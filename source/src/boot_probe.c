@@ -734,7 +734,10 @@ _Static_assert(sizeof(FYMessage)==28,"MSG32");
 static FYMessage messages[256];
 static unsigned message_count;
 static uint32_t mouse_x,mouse_y,mouse_keys;
-static uint8_t key_down[256], physical_keys[256];
+static uint8_t key_down[256], key_sources[256];
+enum { KEY_KEYBOARD=1, KEY_WASD=2, KEY_GAMEPAD=4 };
+static bool menu_pointer_enabled;
+enum { FY_INPUT_FOCUS_LOST=0x7f01 };
 static FYMessage last_message;
 static bool enqueue_message(uint32_t hwnd,uint32_t msg,uint32_t w,uint32_t l) {
     if (message_count==sizeof(messages)/sizeof(messages[0])) return false;
@@ -746,11 +749,19 @@ static bool enqueue_message(uint32_t hwnd,uint32_t msg,uint32_t w,uint32_t l) {
     messages[index]=(FYMessage){hwnd,msg,w,l,(uint32_t)SDL_GetTicks(),mouse_x,mouse_y};
     return true;
 }
-/* SDL 键值与 Windows VK 不相同；只映射明确支持的键，避免将未知值当成按键。 */
-/* WASD 和实体方向键可以同时按。每个 Guest 方向记录两个来源，
- * 只有最后一个来源释放时才发出 KeyUp。 */
-static uint8_t direction_sources[4];
+/* 同一方向允许 WASD、独立方向键和手柄并用。只有最后一个来源松开
+ * 才发送释放事件。队列没有空间时保留来源状态，下次继续发送。 */
+static bool update_input_key(uint32_t vk,unsigned source,bool pressed,bool repeat) {
+    unsigned old=key_sources[vk], next=pressed?old|source:old&~source;
+    if ((old==0)!=(next==0) || (pressed && repeat && (old&source))) {
+        uint32_t lp=1u|(old?0x40000000u:0)|(pressed?0:0x80000000u);
+        if (!enqueue_message(MAIN_HWND,pressed?0x100:0x101,vk,lp)) return false;
+    }
+    key_sources[vk]=next;
+    return true;
+}
 
+/* SDL 键值与 Windows VK 不同，只映射原版或宿主使用的按键。 */
 static uint32_t direction_alias(SDL_Keycode key) {
     switch (key) {
         case SDLK_A:return 0x25; case SDLK_W:return 0x26;
@@ -793,7 +804,7 @@ static bool map_mouse(float x,float y) {
 }
 static uint32_t mouse_lparam(void) { return (mouse_x&0xffffu)|((mouse_y&0xffffu)<<16); }
 static uint32_t mouse_wparam(void) {
-    return mouse_keys|(physical_keys[0x10]?4u:0u)|(physical_keys[0x11]?8u:0u);
+    return mouse_keys|(key_sources[0x10]?4u:0u)|(key_sources[0x11]?8u:0u);
 }
 /* 不注入任何虚构的启动键。队列满时保留剩余 SDL 事件，等原版消费后再处理。 */
 /* 原版探索状态为 0，相机和角色对象均已挂接后才允许操作。
@@ -826,8 +837,10 @@ int fy_exploration_move(uint32_t actor) {
         keyboard_camera_aim_valid=false;
         return -1;
     }
-    int side=(int)physical_keys[0x27]-(int)physical_keys[0x25];
-    int forward=(int)physical_keys[0x26]-(int)physical_keys[0x28];
+    /* 光标模式的方向键移动界面指针，释放角色的移动状态。 */
+    if (menu_pointer_enabled) goto stop;
+    int side=(key_sources[0x27]!=0)-(key_sources[0x25]!=0);
+    int forward=(key_sources[0x26]!=0)-(key_sources[0x28]!=0);
     if (!side && !forward) goto stop;
 
     uint32_t model=MEM32(actor+0x18);
@@ -951,6 +964,82 @@ static void open_developer_menu(void) {
 }
 #endif
 
+/* 桌面手柄重用键盘消息，菜单、探索和战斗从同一处解释输入。
+ * 一次接管第一个可用设备，拔出后允许接管另一台设备。 */
+static SDL_Gamepad *desktop_gamepad;
+static Uint64 next_gamepad_poll,next_gamepad_search,gamepad_repeat[4];
+static bool gamepad_ready;
+/* 前四项与原版 VK 方向键顺序一致，额外接受左摇杆及按住连发。 */
+static const struct { uint8_t key; SDL_GamepadButton button; } gamepad_bindings[]={
+    {0x25,SDL_GAMEPAD_BUTTON_DPAD_LEFT},{0x26,SDL_GAMEPAD_BUTTON_DPAD_UP},
+    {0x27,SDL_GAMEPAD_BUTTON_DPAD_RIGHT},{0x28,SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+    {0x0d,SDL_GAMEPAD_BUTTON_SOUTH},{0x1b,SDL_GAMEPAD_BUTTON_EAST},
+    {0x77,SDL_GAMEPAD_BUTTON_NORTH},{8,SDL_GAMEPAD_BUTTON_WEST},
+    {0x70,SDL_GAMEPAD_BUTTON_START},{9,SDL_GAMEPAD_BUTTON_BACK},
+    {0x10,SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
+};
+
+static void pump_gamepad(bool focused,bool exploring) {
+    if (!desktop_boot_enabled || !SDL_WasInit(SDL_INIT_GAMEPAD)) return;
+    Uint64 now=SDL_GetTicks();
+    if (focused && now<next_gamepad_poll) return;
+    next_gamepad_poll=now+16;
+    if (desktop_gamepad && !SDL_GamepadConnected(desktop_gamepad)) {
+        SDL_CloseGamepad(desktop_gamepad);
+        desktop_gamepad=NULL;
+        gamepad_ready=false;
+        next_gamepad_search=now;
+    }
+    if (!desktop_gamepad && now>=next_gamepad_search) {
+        int count=0;
+        SDL_JoystickID *ids=SDL_GetGamepads(&count);
+        for (int i=0;i<count && !desktop_gamepad;i++) desktop_gamepad=SDL_OpenGamepad(ids[i]);
+        SDL_free(ids);
+        if (desktop_gamepad) {
+            const char *name=SDL_GetGamepadName(desktop_gamepad);
+            fprintf(stderr,"[手柄] 桌面输入已连接 %s\n",name?name:"");
+        }
+        next_gamepad_search=now+250;
+    }
+
+    bool pressed[SDL_arraysize(gamepad_bindings)]={0};
+    if (!focused) gamepad_ready=false;
+    if (focused && desktop_gamepad) {
+        /* 同轴上方向键优先。摇杆内圈设松开阈值，避免在死区边缘反复触发。 */
+        int x=SDL_GetGamepadAxis(desktop_gamepad,SDL_GAMEPAD_AXIS_LEFTX);
+        int y=SDL_GetGamepadAxis(desktop_gamepad,SDL_GAMEPAD_AXIS_LEFTY);
+        int axis[]={-x,-y,x,y};
+        for (unsigned i=0;i<SDL_arraysize(pressed);i++)
+            pressed[i]=(gamepad_bindings[i].key!=0x10 || menu_pointer_enabled) &&
+                SDL_GetGamepadButton(desktop_gamepad,gamepad_bindings[i].button);
+        for (unsigned i=0;i<2;i++) {
+            if (pressed[i] || pressed[i+2]) continue;
+            for (unsigned j=i;j<4;j+=2) {
+                bool held=(key_sources[gamepad_bindings[j].key]&KEY_GAMEPAD)!=0;
+                pressed[j]=axis[j]>(held?10000:15000);
+            }
+        }
+        if (!gamepad_ready) {
+            /* 插入和重新聚焦时先等回中，避免仍握着的按键确认菜单。 */
+            bool neutral=true;
+            for (unsigned i=0;i<SDL_arraysize(pressed);i++) neutral &= !pressed[i];
+            gamepad_ready=neutral;
+        }
+    }
+
+    for (unsigned i=0;i<SDL_arraysize(gamepad_bindings);i++) {
+        uint32_t vk=gamepad_bindings[i].key;
+        bool was=(key_sources[vk]&KEY_GAMEPAD)!=0, down=gamepad_ready && pressed[i];
+        if (down!=was) {
+            if (update_input_key(vk,KEY_GAMEPAD,down,false) && i<4)
+                gamepad_repeat[i]=now+(menu_pointer_enabled?160:300);
+        } else if (i<4 && down && (!exploring || menu_pointer_enabled) && now>=gamepad_repeat[i]) {
+            if (update_input_key(vk,KEY_GAMEPAD,true,true))
+                gamepad_repeat[i]=now+(menu_pointer_enabled?32:95);
+        }
+    }
+}
+
 static void pump_messages(void) {
     SDL_Event event;
     if (!main_window) return;
@@ -965,18 +1054,26 @@ static void pump_messages(void) {
         }
     }
     Uint32 id=SDL_GetWindowID(main_window);
-    while (message_count<256 && SDL_PollEvent(&event)) {
+    static bool clear_keyboard;
+    for (;;) {
+        /* 失焦时 Windows 可能不再送释放事件。队列满了就等 Guest 消费后继续释放。 */
+        if (clear_keyboard) {
+            for (uint32_t vk=0;vk<256 && message_count<256;vk++) {
+                if (key_sources[vk]&(KEY_KEYBOARD|KEY_WASD))
+                    update_input_key(vk,KEY_KEYBOARD|KEY_WASD,false,false);
+            }
+            if (message_count==256) break;
+            clear_keyboard=false;
+        }
+        if (message_count==256 || !SDL_PollEvent(&event)) break;
         switch(event.type) {
             case SDL_EVENT_QUIT:
                 enqueue_message(0,0x12,0,0); break;
             case SDL_EVENT_WINDOW_FOCUS_LOST:
                 if (event.window.windowID==id && desktop_boot_enabled) {
-                    /* 失焦时系统可能不再送按键释放，避免重新聚焦后角色继续跑动。 */
-                    for (uint32_t vk=0x25;vk<=0x28;vk++) if (physical_keys[vk]) {
-                        physical_keys[vk]=false;
-                        direction_sources[vk-0x25]=0;
-                        if (message_count<256) enqueue_message(MAIN_HWND,0x101,vk,0xc0000001);
-                    }
+                    enqueue_message(MAIN_HWND,FY_INPUT_FOCUS_LOST,0,0);
+                    clear_keyboard=true;
+                    gamepad_ready=false;
                 }
                 break;
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
@@ -999,30 +1096,14 @@ static void pump_messages(void) {
                         fullscreen_requested=!fullscreen_requested;
                     break;
                 }
-                bool up=event.type==SDL_EVENT_KEY_UP, old=physical_keys[vk];
-                if (vk>=0x25 && vk<=0x28) {
-                    uint8_t *sources=&direction_sources[vk-0x25];
-                    unsigned bit=alias?2:1;
-                    if (up) {
-                        if (!(*sources&bit)) break;
-                        *sources&=~bit;
-                        if (*sources) break;
-                    } else {
-                        bool already=(*sources&bit)!=0;
-                        *sources|=bit;
-                        if (old && !already) break;
-                    }
-                }
+                bool up=event.type==SDL_EVENT_KEY_UP;
                 if (game && !up && (vk==0x71 || vk==0x73)) {
                     if (event.key.repeat) break;
                     camera_mode=(vk==0x71 && MEM32(game+4)==1)?0:vk;
                     camera_applied=scene_generation;
                     fprintf(stderr,"[镜头] 请求 F%u，记忆=%u\n",vk-0x6f,camera_mode);
                 }
-                physical_keys[vk]=!up;
-                /* Guest 需要 Windows 的按下/释放及上一状态位；SDL 扫描码并非 PC 扫描码。 */
-                uint32_t lp=1u|(old?0x40000000u:0)|(up?0x80000000u:0);
-                enqueue_message(MAIN_HWND,up?0x101:0x100,vk,lp);
+                update_input_key(vk,alias?KEY_WASD:KEY_KEYBOARD,!up,event.key.repeat);
                 break;
             }
             case SDL_EVENT_MOUSE_MOTION:
@@ -1051,6 +1132,7 @@ static void pump_messages(void) {
             default: break;
         }
     }
+    pump_gamepad((SDL_GetWindowFlags(main_window)&SDL_WINDOW_INPUT_FOCUS)!=0,game!=0);
     apply_fullscreen_request();
 }
 
@@ -1191,6 +1273,195 @@ static bool battle_keyboard(FYMessage m) {
     return false;
 }
 
+/* 菜单焦点跟随原版当前注册、可响应点击的按钮。坐标沿用原版精灵父子关系，
+ * 因此弹窗按钮的相对位置、宽屏黑边和窗口缩放都不会改变命中点。 */
+typedef struct { uint32_t button; int x,y; uint32_t group; } MenuPoint;
+static MenuPoint menu_focus;
+
+static void menu_mouse(uint32_t msg,unsigned mask,int x,int y) {
+    mouse_x=x;
+    mouse_y=y;
+    window_message(msg,mouse_wparam()|mask,mouse_lparam());
+}
+
+static unsigned menu_button_point(uint32_t button,MenuPoint *point) {
+    if (!button || MEM32(button)!=0x004C9928 || MEM32(button+0x0c) ||
+        MEM32(button+0x1c)) return 0;
+
+    /* +0x14 是精灵句柄。原版 0043CD00 从句柄取得当前精灵。 */
+    uint32_t handle=MEM32(button+0x14);
+    uint32_t sprite=hle_call_guest(0x0043CD00,1,&handle);
+    if (!sprite) return 0;
+    int x=(int32_t)MEM32(sprite+0x10)/2,y=(int32_t)MEM32(sprite+0x14)/2;
+    for (unsigned depth=0;sprite && depth<16;depth++) {
+        x+=(int32_t)MEM32(sprite+8);
+        y+=(int32_t)MEM32(sprite+0x0c);
+        sprite=MEM32(sprite+0x40);
+    }
+    if (sprite || x<0 || x>=logical_w || y<0 || y>=logical_h) return 0;
+    *point=(MenuPoint){.button=button,.x=x,.y=y};
+    return 1;
+}
+
+static void menu_click(MenuPoint point,unsigned button) {
+    menu_mouse(0x200,0,point.x,point.y);
+    menu_mouse(button==1?0x201:0x204,button,point.x,point.y);
+    menu_mouse(button==1?0x202:0x205,0,point.x,point.y);
+}
+
+static bool menu_keyboard(FYMessage m) {
+    if (!desktop_boot_enabled || (m.msg!=0x100 && m.msg!=0x101)) return false;
+    bool tab=m.w==9, direction=m.w>=0x25 && m.w<=0x28, confirm=m.w==13 || m.w==32;
+    bool cancel=m.w==0x1b;
+    if (!tab && !direction && !confirm && !cancel) return false;
+    uint32_t game=MEM32(0x004E7508),ui=MEM32(0x004E2B38);
+    if (!game || MEM32(game)!=5 || !ui || MEM32(ui)!=0x004C9B70) return false;
+
+    /* 从活动界面容器取按钮。系统标签和角色栏由 004C99C0 按钮组转发鼠标输入。 */
+    MenuPoint points[200];
+    unsigned count=0;
+    uint32_t active_count=MEM32(ui+4), modal=MEM32(ui+0xfb4);
+    uint32_t save_list=0,cancel_button=0;
+    bool focus_attached=false;
+    if (active_count>200 || modal) return false;
+    for (unsigned i=0;i<active_count && count<SDL_arraysize(points);i++) {
+        uint32_t control=MEM32(ui+8+4*i);
+        if (!control) continue;
+        if (control==menu_focus.button) focus_attached=true;
+        if (MEM32(control+0x0c) || MEM32(control+0x1c)) continue;
+        uint32_t type=MEM32(control);
+        if (type==0x004C9CE8) save_list=control;
+        if (type==0x004CA2B8) cancel_button=MEM32(control+0x17c);
+        if (type==0x004C9928 && MEM32(control+0x38)==0x002DCBB2) cancel_button=control;
+        if (type==0x004C99C0) {
+            uint32_t group=MEM32(control+0x38);
+            if (group && group==menu_focus.group) focus_attached=true;
+            unsigned buttons=MEM32(control+0x1f8);
+            for (unsigned j=0;j<buttons && j<100 && count<SDL_arraysize(points);j++) {
+                uint32_t button=MEM32(control+0x68+j*4);
+                if (button==menu_focus.button) focus_attached=true;
+                if (menu_button_point(button,&points[count])) points[count++].group=group;
+            }
+        } else {
+            count+=menu_button_point(control,&points[count]);
+        }
+    }
+    if (!count) return false;
+
+    int current=-1;
+    for (unsigned i=0;i<count;i++) if (points[i].button==menu_focus.button) current=(int)i;
+    if (m.msg==0x101) return true;
+    if ((tab || confirm || cancel) && (m.l&0x40000000u)) return true;
+    if (cancel) {
+        MenuPoint point;
+        menu_focus=(MenuPoint){0};
+        if (save_list && !cancel_button) cancel_button=MEM32(save_list+0x818);
+        if (menu_button_point(cancel_button,&point)) menu_click(point,1);
+        else menu_click((MenuPoint){.x=(int)mouse_x,.y=(int)mouse_y},2);
+        return true;
+    }
+    /* 存读档列表默认沿用自己的行号、翻页和确认按钮。Tab 可移到列表外的按钮。 */
+    if (save_list && current<0 && !tab) {
+        if (direction) {
+            uint32_t saved_ecx=g_ecx,args[]={m.w,1};
+            g_ecx=save_list;
+            hle_call_guest(0x004751C0,2,args);
+            g_ecx=saved_ecx;
+        } else {
+            /* 游戏内列表另有储存按钮，标题读档列表只注册载入按钮。 */
+            uint32_t button=MEM32(save_list+0x810);
+            if (!button) button=MEM32(save_list+0x814);
+            MenuPoint point;
+            if (menu_button_point(button,&point)) menu_click(point,1);
+        }
+        return true;
+    }
+
+    int best=0;
+    if (direction && focus_attached) {
+        best=current;
+        int best_score=INT_MAX;
+        for (unsigned i=0;i<count;i++) {
+            int dx=points[i].x-menu_focus.x,dy=points[i].y-menu_focus.y;
+            int ahead=m.w==0x25?-dx:m.w==0x26?-dy:m.w==0x27?dx:dy;
+            int across=m.w==0x25 || m.w==0x27?dy:dx;
+            int score=ahead+2*abs(across);
+            if (ahead>0 && score<best_score) {
+                best=(int)i;
+                best_score=score;
+            }
+        }
+        /* 当前标签激活后可能变为禁用，仍可从其位置向下一个标签移动。 */
+        if (best<0) return true;
+    } else if (current<0) {
+        for (unsigned i=1;i<count;i++) {
+            if (points[i].y<points[best].y ||
+                (points[i].y==points[best].y && points[i].x<points[best].x)) best=(int)i;
+        }
+    } else if (tab) {
+        int step=key_down[0x10]?-1:1;
+        best=(current+step+(int)count)%(int)count;
+        if (save_list && (current+step<0 || current+step>=(int)count)) {
+            menu_focus=(MenuPoint){0};
+            return true;
+        }
+    } else {
+        best=current;
+    }
+
+    MenuPoint point=points[best];
+    menu_focus=point;
+    /* 先显示焦点，按确认时才交给原版按钮。原版仍负责检查并执行相应菜单动作。 */
+    if (confirm && current>=0) menu_click(point,1);
+    else menu_mouse(0x200,0,point.x,point.y);
+    return true;
+}
+
+/* 有些原版控件需要拖动或精确点选。键盘光标保留游戏内的鼠标语义，
+ * 使用逻辑坐标，不移动桌面指针，也不影响下一次实体鼠标输入。 */
+static uint32_t menu_pointer_button, menu_pointer_key_held;
+static int menu_pointer_x,menu_pointer_y;
+
+static bool menu_pointer_key(FYMessage m) {
+    if (!desktop_boot_enabled || (m.msg!=0x100 && m.msg!=0x101)) return false;
+    bool press=m.msg==0x100, repeat=(m.l&0x40000000u)!=0;
+    if (m.w==0x77) {
+        if (press && !repeat && !menu_pointer_button) {
+            menu_pointer_enabled=!menu_pointer_enabled;
+            if (menu_pointer_enabled) {
+                menu_pointer_x=mouse_x<(uint32_t)logical_w?(int)mouse_x:logical_w/2;
+                menu_pointer_y=mouse_y<(uint32_t)logical_h?(int)mouse_y:logical_h/2;
+                menu_mouse(0x200,0,menu_pointer_x,menu_pointer_y);
+            }
+        }
+        return true;
+    }
+    if (!menu_pointer_enabled) return false;
+    if (m.w>=0x25 && m.w<=0x28) {
+        if (press) {
+            int step=key_down[0x10]?2:10;
+            menu_pointer_x=SDL_clamp(menu_pointer_x+step*((m.w==0x27)-(m.w==0x25)),0,logical_w-1);
+            menu_pointer_y=SDL_clamp(menu_pointer_y+step*((m.w==0x28)-(m.w==0x26)),0,logical_h-1);
+            menu_mouse(0x200,menu_pointer_button,menu_pointer_x,menu_pointer_y);
+        }
+        return true;
+    }
+
+    /* 保持按下和释放分离，让滑块与拖动操作收到原来的顺序。 */
+    unsigned mask=m.w==13 || m.w==32?1:m.w==8 || m.w==0x1b?2:0;
+    if (!mask) return false;
+    if (press && !repeat && !menu_pointer_button) {
+        menu_pointer_button=mask;
+        menu_pointer_key_held=m.w;
+        menu_mouse(mask==1?0x201:0x204,mask,menu_pointer_x,menu_pointer_y);
+    } else if (!press && menu_pointer_button && menu_pointer_key_held==m.w) {
+        menu_pointer_button=0;
+        menu_pointer_key_held=0;
+        menu_mouse(mask==1?0x202:0x205,0,menu_pointer_x,menu_pointer_y);
+    }
+    return true;
+}
+
 static void dispatch_message(void) {
     if (!A32(0)) RET(0,1);
     FYMessage m; memcpy(&m,APTR(0),sizeof(m));
@@ -1202,7 +1473,15 @@ static void dispatch_message(void) {
         RET(0,1);
     }
 #endif
-    if (battle_keyboard(m)) RET(0,1);
+    if (m.msg==FY_INPUT_FOCUS_LOST) {
+        /* 失焦时终止拖动。在画面外释放，避免把拖动误提交为点击。 */
+        if (menu_pointer_button)
+            menu_mouse(menu_pointer_button==1?0x202:0x205,0,-1,-1);
+        menu_pointer_button=menu_pointer_key_held=0;
+        RET(0,1);
+    }
+    if (m.msg>=0x200 && m.msg<=0x209) menu_focus=(MenuPoint){0};
+    if (menu_pointer_key(m) || battle_keyboard(m) || menu_keyboard(m)) RET(0,1);
     /* 单独记录点击的同步处理时间，区分输入消息排队与游戏回调长时间阻塞。 */
     if (desktop_boot_enabled && (m.msg==0x201 || m.msg==0x202)) {
         Uint32 start=(Uint32)SDL_GetTicks();
@@ -1258,15 +1537,21 @@ static int message_probe(void) {
     e.type=SDL_EVENT_KEY_UP; ok &= SDL_PushEvent(&e);
     ok &= hle_call_guest(peek,5,args)==1 && MEM32(buf+4)==0x101 && MEM32(buf+12)==0xc0000001;
     ok &= hle_call_guest(hle_resolve("GetKeyState"),1,&key)==0;
-    /* W 和实体上键合并，提前释放其中一个不会在 Guest 里中断方向。 */
+    /* W、实体上键与手柄共用 Guest 上键，先松开键盘不会停止手柄输入。 */
     e.key.key=SDLK_W; e.type=SDL_EVENT_KEY_DOWN;
     ok &= SDL_PushEvent(&e) && hle_call_guest(peek,5,args)==1 && MEM32(buf+8)==0x26;
     e.key.key=SDLK_UP;
     ok &= SDL_PushEvent(&e) && hle_call_guest(peek,5,args)==0;
+    ok &= update_input_key(0x26,KEY_GAMEPAD,true,false) && hle_call_guest(peek,5,args)==0;
     e.type=SDL_EVENT_KEY_UP;
     ok &= SDL_PushEvent(&e) && hle_call_guest(peek,5,args)==0;
     e.key.key=SDLK_W;
-    ok &= SDL_PushEvent(&e) && hle_call_guest(peek,5,args)==1 && MEM32(buf+4)==0x101 && MEM32(buf+8)==0x26;
+    ok &= SDL_PushEvent(&e) && hle_call_guest(peek,5,args)==0;
+    key=0x26;
+    ok &= (hle_call_guest(hle_resolve("GetKeyState"),1,&key)&0x8000)!=0;
+    ok &= update_input_key(key,KEY_GAMEPAD,false,false);
+    ok &= hle_call_guest(peek,5,args)==1 && MEM32(buf+4)==0x101 && MEM32(buf+8)==key;
+    ok &= hle_call_guest(hle_resolve("GetKeyState"),1,&key)==0;
     memset(&e,0,sizeof(e)); e.type=SDL_EVENT_MOUSE_BUTTON_DOWN; e.button.windowID=SDL_GetWindowID(main_window);
     e.button.button=SDL_BUTTON_LEFT; e.button.x=23; e.button.y=45;
     ok &= SDL_PushEvent(&e);
@@ -1298,7 +1583,7 @@ static int message_probe(void) {
     ok &= hle_call_guest(hle_resolve("GetCapture"),0,NULL)==0;
     ok &= hle_call_guest(hle_resolve("ReleaseCapture"),0,NULL)==0;
     fprintf(stderr,"[鼠标捕获 ABI] 单窗口归属及释放：%s\n",ok?"通过":"失败");
-    mouse_keys=mouse_x=mouse_y=0; memset(key_down,0,sizeof(key_down)); memset(physical_keys,0,sizeof(physical_keys)); memset(direction_sources,0,sizeof(direction_sources)); memset(&last_message,0,sizeof(last_message));
+    mouse_keys=mouse_x=mouse_y=0; memset(key_down,0,sizeof(key_down)); memset(key_sources,0,sizeof(key_sources)); memset(&last_message,0,sizeof(last_message));
     hle_scratch_release(mark);
     fprintf(stderr,"[MSG32 ABI] SDL 键鼠事件、过滤、移除、退出消息及边界：%s\n",ok?"通过":"失败");
     return !ok;

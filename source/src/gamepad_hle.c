@@ -67,6 +67,10 @@ static void root_enum(void) {
     uint32_t type=A32(1), cb=A32(2), ctx=A32(3), flags=A32(4);
     if (!cb || (flags&~1u)) RET(BAD_PARAM,5);
     if (type!=4) RET(UNSUPPORTED,5);
+    /* 桌面模式由宿主合并键盘与手柄输入，同一物理设备只分派一次。
+     * 离屏运行及 ABI 自检仍通过原版 DirectInput 格式枚举设备。 */
+    extern SDL_Window *fy_desktop_window(void);
+    if (fy_desktop_window()) RET(0,5);
     SDL_UpdateGamepads(); int count=0; SDL_JoystickID *ids=SDL_GetGamepads(&count);
     if (!ids) { fprintf(stderr,"[手柄] 枚举失败：%s\n",SDL_GetError()); RET(UNSUPPORTED,5); }
     fprintf(stderr,"[手柄] SDL3 已连接标准手柄=%d\n",count);
