@@ -1,0 +1,102 @@
+{
+  "msys2": {
+    "filename": "msys2-base-x86_64-20260927.sfx.exe",
+    "url": "https://github.com/msys2/msys2-installer/releases/download/2026-09-27/msys2-base-x86_64-20260927.sfx.exe",
+    "sha256": "ad336cccfda47758b5e15cda993fbba421115cb0b126697daef1ee4dfe37209f",
+    "mirrors": [
+      "https://repo.msys2.org/distrib/x86_64/msys2-base-x86_64-20260927.sfx.exe",
+      "https://mirrors.tuna.tsinghua.edu.cn/msys2/distrib/x86_64/msys2-base-x86_64-20260927.sfx.exe",
+      "https://mirrors.ustc.edu.cn/msys2/distrib/x86_64/msys2-base-x86_64-20260927.sfx.exe"
+    ]
+  },
+  "python": {
+    "filename": "cpython-3.12.16+20261211-x86_64-pc-windows-msvc-install_only.tar.gz",
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261211/cpython-3.12.16%2B20261211-x86_64-pc-windows-msvc-install_only.tar.gz",
+    "sha256": "f9dad5bbd14035202bf9598e2032ac15d3036b6ab3e1acaaa13d3f9986168b82",
+    "mirrors": [
+      "https://mirror.nju.edu.cn/github-release/astral-sh/python-build-standalone/20261211/cpython-3.12.16%2B20261211-x86_64-pc-windows-msvc-install_only.tar.gz",
+      "https://mirrors.lzu.edu.cn/github-release/astral-sh/python-build-standalone/20261211/cpython-3.12.16%2B20261211-x86_64-pc-windows-msvc-install_only.tar.gz",
+      "https://registry.npmmirror.com/-/binary/python-build-standalone/20261211/cpython-3.12.16%2B20261211-x86_64-pc-windows-msvc-install_only.tar.gz"
+    ]
+  },
+  "packages": [
+    "mingw-w64-clang-x86_64-clang",
+    "mingw-w64-clang-x86_64-cmake",
+    "mingw-w64-clang-x86_64-ninja",
+    "mingw-w64-clang-x86_64-binutils",
+    "mingw-w64-clang-x86_64-winpthreads"
+  ],
+  "msys2_repositories": [
+    "https://mirror.msys2.org",
+    "https://repo.msys2.org",
+    "https://mirrors.tuna.tsinghua.edu.cn/msys2",
+    "https://mirrors.ustc.edu.cn/msys2",
+    "https://mirror.nju.edu.cn/msys2"
+  ],
+  "pypi_indexes": [
+    "https://mirrors.tuna.tsinghua.edu.cn/pypi/web/simple",
+    "https://mirrors.ustc.edu.cn/pypi/simple",
+    "https://mirrors.nju.edu.cn/pypi/web/simple",
+    "https://mirrors.sjtug.sjtu.edu.cn/pypi/web/simple",
+    "https://mirrors.aliyun.com/pypi/simple",
+    "https://repo.huaweicloud.com/repository/pypi/simple"
+  ],
+  "github_proxy_fallbacks": [
+    "https://gh-proxy.com",
+    "https://ghproxy.net"
+  ],
+  "wheels": [
+    {
+      "project": "capstone",
+      "filename": "capstone-5.0.6-py3-none-win_amd64.whl",
+      "bundled": true,
+      "url": "https://files.pythonhosted.org/packages/da/72/ff7894c2fb5716d9a3ce9c27ba34b29d991a11d8442d2ef0fcdc5564ba7e/capstone-5.0.6-py3-none-win_amd64.whl",
+      "sha256": "761c3deae00b22ac697081cdae1383bb90659dd0d79387a09cf5bdbb22b17064",
+      "platform": "win32"
+    },
+    {
+      "project": "capstone",
+      "filename": "capstone-5.0.6-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "url": "https://files.pythonhosted.org/packages/78/7f/ec0687bbe8f6b128f1d41d90ec7cedfd1aaaa4ecb1ae8d334acc7dad8013/capstone-5.0.6-py3-none-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+      "sha256": "0358855773100bb91ae6681fabce7299df83156945ba943f6211061a592c54a6",
+      "platform": "linux"
+    },
+    {
+      "project": "pefile",
+      "filename": "pefile-2024.8.26-py3-none-any.whl",
+      "bundled": true,
+      "url": "https://files.pythonhosted.org/packages/54/16/12b82f791c7f50ddec566873d5bdd245baa1491bac11d15ffb98aecc8f8b/pefile-2024.8.26-py3-none-any.whl",
+      "sha256": "76f8b485dcd3b1bb8166f1128d395fa3d87af26360c2358fb75b80019b957c6f",
+      "platform": "any"
+    }
+  ],
+  "prebuilt_windows": [
+    {
+      "name": "llvm",
+      "filename": "llvm-mingw-20261215-ucrt-x86_64.zip",
+      "url": "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-x86_64.zip",
+      "sha256": "3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797",
+      "folder": "llvm-mingw-20261215-ucrt-x86_64",
+      "required": "bin/clang.exe"
+    },
+    {
+      "name": "cmake",
+      "filename": "cmake-4.2.3-windows-x86_64.zip",
+      "url": "https://github.com/Kitware/CMake/releases/download/v4.2.3/cmake-4.2.3-windows-x86_64.zip",
+      "mirrors": ["https://cmake.org/files/v4.2/cmake-4.2.3-windows-x86_64.zip"],
+      "sha256": "eb4ebf5155dbb05436d675706b2a08189430df58904257ae5e91bcba4c86933c",
+      "folder": "cmake-4.2.3-windows-x86_64",
+      "required": "bin/cmake.exe"
+    },
+    {
+      "name": "ninja",
+      "filename": "ninja-win.zip",
+      "bundled": true,
+      "url": "https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip",
+      "mirrors": ["https://downloads.sourceforge.net/project/ninja.mirror/v1.13.2/ninja-win.zip"],
+      "sha256": "07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65",
+      "folder": "",
+      "required": "ninja.exe"
+    }
+  ]
+}

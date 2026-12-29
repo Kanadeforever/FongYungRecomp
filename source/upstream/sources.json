@@ -1,0 +1,40 @@
+{
+  "pcrecomp-main": {
+    "bundled": true,
+    "url": "https://github.com/sp00nznet/pcrecomp/archive/838d65049dc166827a67ab068abedeec8a49263f.zip",
+    "tree_sha256": "ec2c480bc7dcb4a4fd3b320018dba15f3140e3cd1f85adb1ec4d9ada3de877c1",
+    "original_zip_sha256": "62dbe411f514199b21ae6b4f4d00d81766a23fdaeeaf825f151e62bbedab76e6",
+    "files": 400
+  },
+  "x86-recomp-lifter-main": {
+    "bundled": true,
+    "url": "https://github.com/Plastiquewind/x86-recomp-lifter/archive/2d446ef3bcef53a799fbb4d4b5843444f611732e.zip",
+    "tree_sha256": "77813cd1d4c423b729c2a7bcb7176b11d49dcb28e3ca0a4ae58a85855206cea9",
+    "original_zip_sha256": "2fc1cb128d5d035578781a8ce8fce9921522de204d37a48fd49d61119e76f1c3",
+    "files": 149
+  },
+  "SDL-release-3.4.22": {
+    "url": "https://github.com/libsdl-org/SDL/archive/refs/tags/release-3.4.22.zip",
+    "tree_sha256": "62002945353f8a4193e19ea926cb5a77b0c15bae332c3feb70b6dffc14ec86eb",
+    "original_zip_sha256": "a0339081f0bea3e31fce2a46c2d1750bc00c5298dd8f4681ab19e3f39a2a3449",
+    "files": 2194
+  },
+  "freetype-2.15.0": {
+    "filename": "freetype-2.15.0.tar.xz",
+    "url": "https://download.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz",
+    "sha256": "93cd47eb719c325107f2d3cf087d06299e944c3b48a40b55537302304dea1dd5",
+    "mirrors": [
+      "https://download-mirror.savannah.gnu.org/releases/freetype/freetype-2.15.0.tar.xz",
+      "https://downloads.sourceforge.net/project/freetype/freetype2/2.15.0/freetype-2.15.0.tar.xz"
+    ]
+  },
+  "stb_vorbis": {
+    "filename": "stb_vorbis.c",
+    "bundled_gzip": "stb_vorbis.c.gz",
+    "url": "https://raw.githubusercontent.com/nothings/stb/f0569113c93ad095470c54bf34a17b36646bbbb5/stb_vorbis.c",
+    "sha256": "4c7cb2ff1f7011e9d67950446b7eb9ca044f2e464d76bfbb0b84dd2e23e65636",
+    "mirrors": [
+      "https://cdn.jsdelivr.net/gh/nothings/stb@f0569113c93ad095470c54bf34a17b36646bbbb5/stb_vorbis.c"
+    ]
+  }
+}

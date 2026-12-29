@@ -1,0 +1,16 @@
+/.archive/
+/archive/
+/.build/
+/release/
+/.local/
+source/upstream/wheels/
+/source/upstream/bundled/
+/source/upstream/stb_vorbis.c.gz
+/source/config/analysis/
+/pyghidra_mcp_projects/
+__pycache__/
+*.pyc
+source/upstream/*.zip
+source/upstream/*.tar.xz
+AGENTS.md
+/docs/完整接档.md
