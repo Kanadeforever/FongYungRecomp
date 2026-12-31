@@ -70,6 +70,13 @@ def import_player_assets(source, assets):
 def build(args):
     # 先校验用户资产和原版 EXE，避免耗时编译后才发现样本不匹配。
     public = player_build(ROOT)
+    # 玩家默认构建精简程序，开发目录默认保留可定位到源码的调试信息。
+    if args.variant is None:
+        if args.optimization:
+            args.variant='debug' if args.optimization=='0' else 'release'
+        else:
+            args.variant='release' if public else 'debug'
+    print('构建类型：'+args.variant,flush=True)
     if public and not WINDOWS:
         raise ValueError('玩家构建入口需要 Windows x64。')
     selected = os.environ.get("FY_SELECTED_GAME_EXE") if public else None
@@ -114,7 +121,12 @@ def build(args):
         raise ValueError('缺少 X11/Xext 开发库，请参考构建说明。')
     target = LOCAL / sample
     # 不覆盖此前的本地资产、存档或运行日志，避免构建工具删除玩家数据。
-    if not public and target.exists():
+    # 日常重复构建只更新已有同样本目录中的程序和报告，保留玩家存档与配置。
+    reuse = WINDOWS and not public and target.is_dir() and not args.include_saves and (target/'local.json').is_file()
+    if reuse:
+        saved=json.loads((target/'local.json').read_text(encoding='utf-8'))
+        reuse=saved.get('sample')==sample and (target/'assets').is_dir() and target.resolve()==LOCAL.resolve()/sample
+    if not public and target.exists() and not reuse:
         raise ValueError('本地测试目录已存在；请先备份并移走 '+str(target))
     env = dict(os.environ, FY_FONT_CJK=str(font), FY_FONT_CJK_FACE=str(args.face))
     if latin:
@@ -138,7 +150,7 @@ def build(args):
     print(f'编译并发：{args.jobs}',flush=True)
     if public: print('[progress] 36',flush=True)
     cmd = [str(py),str(TOOLS/'boot_probe.py'),str(exe),'--sample',sample,'--desktop',
-           '--build-only','--cc',args.cc,'--jobs',str(args.jobs),'--optimization',args.optimization]
+           '--build-only','--cc',args.cc,'--jobs',str(args.jobs),'--variant',args.variant]
     subprocess.run(cmd,env=env,check=True)
     compiled = sample_build_dir(ROOT,sample)
     report = json.loads((compiled/'report.json').read_text(encoding='utf-8'))
@@ -168,23 +180,40 @@ def build(args):
     import tempfile
     temporary = Path(tempfile.mkdtemp(prefix='.staging-',dir=LOCAL))
     try:
-        entries = stage_assets(assets,temporary/'assets',args.include_saves)
-        (temporary/'assets'/'save').mkdir(exist_ok=True)
         shutil.copy2(program,temporary/PROGRAM)
-        # Linux 诊断程序仍从文件加载样本。Windows 宿主已链接初始化数据。
-        if not WINDOWS:
-            shutil.copy2(exe,temporary/SAMPLE_FILENAMES[sample])
-            if digest(temporary/SAMPLE_FILENAMES[sample]) != SAMPLE_DIGESTS[sample]:
-                raise ValueError('原版样本复制校验失败。')
         shutil.copy2(compiled/'report.json',temporary/'report.json')
-        (temporary/'logs').mkdir()
-        # 记录字体外部路径，避免重新分发字体；移动电脑后可通过 --font 修改。
-        config={'sample':sample,'font':str(font),'face':args.face,'latin':str(latin) if latin else None,'asset_count':len(entries)}
-        (temporary/'local.json').write_text(json.dumps(config,ensure_ascii=False,indent=2),encoding='utf-8')
-        (temporary/'asset_manifest.json').write_text(json.dumps(entries,ensure_ascii=False,indent=2),encoding='utf-8')
-        if target.exists():
-            raise ValueError('目标目录已存在。')
-        temporary.rename(target)
+        if reuse:
+            # 游戏正在运行时 Windows 会拒绝替换，此时旧程序和旧报告都保留。
+            backup=temporary/'previous.exe'
+            if (target/PROGRAM).is_file():
+                shutil.copy2(target/PROGRAM,backup)
+            (temporary/PROGRAM).replace(target/PROGRAM)
+            try:
+                (temporary/'report.json').replace(target/'report.json')
+            except OSError:
+                if backup.exists():
+                    backup.replace(target/PROGRAM)
+                else:
+                    (target/PROGRAM).unlink()
+                raise
+            backup.unlink(missing_ok=True)
+            temporary.rmdir()
+        else:
+            entries = stage_assets(assets,temporary/'assets',args.include_saves)
+            (temporary/'assets'/'save').mkdir(exist_ok=True)
+            # Linux 诊断程序仍从文件加载样本。Windows 宿主已链接初始化数据。
+            if not WINDOWS:
+                shutil.copy2(exe,temporary/SAMPLE_FILENAMES[sample])
+                if digest(temporary/SAMPLE_FILENAMES[sample]) != SAMPLE_DIGESTS[sample]:
+                    raise ValueError('原版样本复制校验失败。')
+            (temporary/'logs').mkdir()
+            # 记录字体外部路径，避免重新分发字体；移动电脑后可通过 --font 修改。
+            config={'sample':sample,'font':str(font),'face':args.face,'latin':str(latin) if latin else None,'asset_count':len(entries)}
+            (temporary/'local.json').write_text(json.dumps(config,ensure_ascii=False,indent=2),encoding='utf-8')
+            (temporary/'asset_manifest.json').write_text(json.dumps(entries,ensure_ascii=False,indent=2),encoding='utf-8')
+            if target.exists():
+                raise ValueError('目标目录已存在。')
+            temporary.rename(target)
     except BaseException:
         shutil.rmtree(temporary,ignore_errors=True)
         raise
@@ -196,6 +225,11 @@ def build(args):
         package = release/'FongYungRecomp-build-kit-win-x64.zip'
         count = export_package(package)
         shutil.copy2(program,release/PROGRAM)
+        if args.variant=='profile':
+            shutil.copy2(compiled/'windows/bin/FongYungRecomp.debug',release/'FongYungRecomp.debug')
+        else:
+            # 其他模式不能沿用不同程序的同名符号。
+            (release/'FongYungRecomp.debug').unlink(missing_ok=True)
         print(f'分发构建包已生成：{package}（{count} 个文件）',flush=True)
     print('本地构建和资产组装完成：'+str(target))
     print('下一步：python "'+str(TOOLS.parent/'build.py')+'" run --sample '+sample)
@@ -250,7 +284,9 @@ def main():
     b.add_argument('--face',type=int,default=0)
     b.add_argument('--cc',default='clang' if WINDOWS else 'gcc')
     b.add_argument('--jobs',type=int,choices=range(1,9),default=None,help='默认按 CPU 与可用内存自动选择 1 至 8 路')
-    b.add_argument('--optimization',choices=('0','2'),default='0')
+    options=b.add_mutually_exclusive_group()
+    options.add_argument('--optimization',choices=('0','2'),help='兼容原有命令行，手动指定优化等级')
+    options.add_argument('--variant',choices=('release','debug','profile'),help='正式、调试或性能分析构建')
     b.add_argument('--include-saves',action='store_true')
     r=sub.add_parser('run',help='在真实桌面运行已组装版本')
     r.add_argument('--sample',choices=tuple(SAMPLE_DIGESTS),default='provided')

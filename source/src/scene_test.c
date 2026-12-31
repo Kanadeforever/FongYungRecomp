@@ -83,10 +83,22 @@ int main(void) {
         .usage=SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,.width=64,.height=64,.layer_count_or_depth=1,
         .num_levels=1,.sample_count=SDL_GPU_SAMPLECOUNT_1};
     depth=SDL_CreateGPUTexture(pair.device,&di);
+    /* 奇数宽度的 RGB565 回读每行有填充，最后一个有效像素也应保持红色。 */
+    SDL_Surface *screen=SDL_CreateSurface(15,10,SDL_PIXELFORMAT_RGB565);
+    bool packed=screen && fy_gpu_pair_clear(&pair,1,(SDL_FColor){1,0,0,1}) &&
+        fy_gpu_pair_read_surface(&pair,1,screen);
+    if (packed) {
+        for (int y=0;y<screen->h;y++) {
+            Uint16 *row=(Uint16*)((Uint8*)screen->pixels+y*screen->pitch);
+            for (int x=0;x<screen->w;x++) packed &= row[x]==0xf800;
+        }
+    }
+    SDL_DestroySurface(screen);
+    if (!packed) goto done;
     texture=fy_gpu_texture_create(pair.device,1,1);
     /* RGB565 = 红255、绿约130、蓝约66；实际 GPU 采样值用于检查调制。 */
     Uint16 texel=0xfc08; Uint8 tex_rgba[4];
-    if(!depth || !texture || !fy_gpu_texture_upload(pair.device,texture,1,1,SDL_PIXELFORMAT_RGB565,&texel,2) ||
+    if(!depth || !texture || !fy_gpu_texture_upload(&pair,texture,1,1,SDL_PIXELFORMAT_RGB565,&texel,2) ||
        !fy_gpu_texture_read(pair.device,texture,0,0,tex_rgba) ||
        !fy_gpu_pair_clear(&pair,1,(SDL_FColor){0,0,0,1}) || !clear_depth(pair.device,depth)) goto done;
     FYSceneState state={.z_enable=1,.z_write=1,.z_func=4,.cull=1,.mag_filter=1,.min_filter=1,.address=1,
@@ -144,13 +156,35 @@ int main(void) {
     for(int k=0;k<3;k++) normals[k]=(FYNormalVertex){v[k].x,v[k].y,v[k].z,0,1,0,v[k].u,v[k].v};
     FYLighting lm={.diffuse={0,0.5f,0,1}};
     FYSceneLight dl={.direction={0,-1,0},.color={1,1,1}};
-    if(!fy_scene_light(v,normals,3,world,&lm,&dl,1) ||
-       !fy_scene_draw(pair.device,&renderer,pair.targets[1],depth,texture,&state,mvp,v,3,indices,3) ||
-       !pixel(&pair,40,32,0,(tex_rgba[1]*128+127)/255,0)) goto done;
-    fprintf(stderr,"[法线光照 GPU 回归] 参考顶点颜色及真实纹理调制：通过\n");
+    /* 同批绘制先写入远处背景，再使用原始法线顶点。验证偏移、光照及单次提交。 */
+    FYSceneUniform uniform={0};
+    Uint32 prior=renderer.submissions;
+    renderer.recording=true;
+    if (!fy_scene_uniform(&uniform,world,&lm,&dl,1)) goto done;
+    for (int k=0;k<3;k++) v[k].z=0.99f;
+    if (!fy_scene_draw(pair.device,&renderer,pair.targets[1],depth,NULL,&state,mvp,v,3,indices,3)) goto done;
+    state.lighting=&uniform;
+    state.light_count=1;
+    if (!fy_scene_draw(pair.device,&renderer,pair.targets[1],depth,texture,&state,mvp,normals,3,indices,3) ||
+        !fy_scene_flush(pair.device,&renderer) || renderer.submissions!=prior+1 ||
+        !pixel(&pair,40,32,0,(tex_rgba[1]*128+127)/255,0)) goto done;
+    /* 让最后一个槽的最后一盏灯独自产生绿色，检查跨区偏移与全部光源上限。 */
+    FYSceneLight many[FY_GPU_LIGHTS]={0};
+    for (unsigned i=0;i<FY_GPU_LIGHTS;i++) many[i].direction[1]=-1;
+    many[FY_GPU_LIGHTS-1]=dl;
+    state.light_count=FY_GPU_LIGHTS;
+    if (!fy_scene_uniform(&uniform,world,&lm,many,FY_GPU_LIGHTS) ||
+        !fy_gpu_pair_clear(&pair,1,(SDL_FColor){0,0,0,1}) || !clear_depth(pair.device,depth) ||
+        !fy_scene_draw(pair.device,&renderer,pair.targets[1],depth,NULL,&state,mvp,normals,3,indices,3) ||
+        !fy_scene_flush(pair.device,&renderer) || !pixel(&pair,40,32,0,128,0)) goto done;
+    state.lighting=NULL;
+    state.light_count=0;
+    renderer.recording=false;
+    if (!fy_scene_light(v,normals,3,world,&lm,&dl,1)) goto done;
+    fprintf(stderr,"[法线光照 GPU 回归] 双绘制单批次及真实纹理调制通过\n");
     /* 色键必须同时保护颜色与深度：近处透明几何不遮挡随后绘制的远处几何。
      * 关闭色键后使用相同纹理，RGB 仍应可见，证明不是上传时清除了颜色。 */
-    if(!fy_gpu_texture_upload_keyed(pair.device,texture,1,1,SDL_PIXELFORMAT_RGB565,&texel,2,true,texel,texel) ||
+    if(!fy_gpu_texture_upload_keyed(&pair,texture,1,1,SDL_PIXELFORMAT_RGB565,&texel,2,true,texel,texel) ||
        !fy_gpu_texture_read(pair.device,texture,0,0,tex_rgba) || tex_rgba[3]!=0 ||
        !fy_gpu_pair_clear(&pair,1,(SDL_FColor){0,0,0,1}) || !clear_depth(pair.device,depth)) goto done;
     state.color_key=true;
@@ -162,7 +196,7 @@ int main(void) {
     if(!fy_scene_draw(pair.device,&renderer,pair.targets[1],depth,texture,&state,mvp,v,3,indices,3) ||
        !pixel(&pair,40,32,0,tex_rgba[1],0)) goto done;
     /* 启用色键时，非色键像素仍须写入颜色与深度。 */
-    if(!fy_gpu_texture_upload_keyed(pair.device,texture,1,1,SDL_PIXELFORMAT_RGB565,&texel,2,true,0,0) ||
+    if(!fy_gpu_texture_upload_keyed(&pair,texture,1,1,SDL_PIXELFORMAT_RGB565,&texel,2,true,0,0) ||
        !fy_gpu_pair_clear(&pair,1,(SDL_FColor){0,0,0,1}) || !clear_depth(pair.device,depth)) goto done;
     state.color_key=true;
     for(int k=0;k<3;k++) {v[k].z=.1f;v[k].diffuse=0xffff0000;}
@@ -175,11 +209,11 @@ int main(void) {
     state.specular=true;
     state.color_key=true;
     if(!fy_gpu_pair_clear(&pair,1,(SDL_FColor){0,0,1,1}) || !clear_depth(pair.device,depth) ||
-       !fy_gpu_texture_upload_keyed(pair.device,texture,1,1,SDL_PIXELFORMAT_RGB565,&texel,2,true,texel,texel)) goto done;
+       !fy_gpu_texture_upload_keyed(&pair,texture,1,1,SDL_PIXELFORMAT_RGB565,&texel,2,true,texel,texel)) goto done;
     for(int k=0;k<3;k++) {v[k].z=.1f;v[k].diffuse=0xff000000;v[k].specular=0x00330505;}
     if (!fy_scene_draw(pair.device,&renderer,pair.targets[1],depth,texture,&state,mvp,v,3,indices,3) ||
         !pixel(&pair,40,32,0,0,255)) goto done;
-    if(!fy_gpu_texture_upload(pair.device,texture,1,1,SDL_PIXELFORMAT_RGB565,&texel,2) ||
+    if(!fy_gpu_texture_upload(&pair,texture,1,1,SDL_PIXELFORMAT_RGB565,&texel,2) ||
        !fy_scene_draw(pair.device,&renderer,pair.targets[1],depth,texture,&state,mvp,v,3,indices,3) ||
        !pixel(&pair,40,32,51,5,5)) goto done;
     state.specular=false;

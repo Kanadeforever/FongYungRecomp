@@ -67,7 +67,7 @@ FongYungRecomp/
 .\source\build_all.bat "D:\YourGameFolder\FongYung"
 ```
 
-本地游戏程序生成在 `release/FongYungRecomp.exe`。将它放在准备好的 `assets` 旁即可运行。编译器配置、Linux 诊断及日志路径见 [源码构建说明](source/readme.md)。
+开发目录默认生成带调试符号的 debug 程序，玩家构建包默认使用 release 模式。性能分析可指定 `--variant profile`。本地游戏程序生成在 `release/FongYungRecomp.exe`。将它放在准备好的 `assets` 旁即可运行。编译器配置、Linux 诊断及日志路径见 [源码构建说明](source/readme.md)。
 
 ## 从源码制作 Windows 安装构建包
 

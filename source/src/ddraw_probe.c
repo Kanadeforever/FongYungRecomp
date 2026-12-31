@@ -249,6 +249,19 @@ static bool scene_completed_since_flip;
 static unsigned scene_flip_count,scene_draws_in_sample;
 static Uint64 scene_submit_ns,scene_present_ns;
 /* Guest 窗口销毁前解除真实交换链，避免 SDL 持有已失效窗口。 */
+/* 二维合成、清屏、回读或替换纹理前先提交三维命令，维持原版调用顺序。 */
+static void flush_sprites(void) {
+    if (!fy_sprite_flush(color_pair.device,&sprite_renderer))
+        hle_fatal("二维批量提交失败：%s",SDL_GetError());
+}
+static void flush_scene(void) {
+    flush_sprites();
+    Uint64 start=scene_renderer.recording?SDL_GetTicksNS():0;
+    if (!fy_scene_flush(color_pair.device,&scene_renderer))
+        hle_fatal("三维批量提交失败：%s",SDL_GetError());
+    if (start) scene_submit_ns+=SDL_GetTicksNS()-start;
+}
+
 void fy_ddraw_release_window(void) { fy_gpu_pair_release_window(&color_pair); }
 static uint32_t surface_table, texture_table;
 static const uint8_t iid_texture2[16]={0x02,0x15,0x28,0x93,0xf8,0x8c,0xd0,0x11,0x89,0xab,0,0xa0,0xc9,0x05,0x41,0x29};
@@ -277,6 +290,7 @@ static uint32_t surface_drop(int i) {
         /* 每个离屏对象释放自己的存储或深度纹理；仍处于锁定状态时明确报错。 */
         if (i>=2) {
             if (surfaces[i].locked || surfaces[i].dc) hle_fatal("释放仍被锁定的离屏表面");
+            flush_scene();
             if (surfaces[i].depth) SDL_ReleaseGPUTexture(color_pair.device,surfaces[i].depth);
             if (surfaces[i].sprite) SDL_ReleaseGPUTexture(color_pair.device,surfaces[i].sprite);
             if (surfaces[i].pixels) hle_free(surfaces[i].pixels);
@@ -360,6 +374,8 @@ static bool draw_ui_sprite(int dst,SDL_GPUTexture *texture,int sw,int sh,SDL_Rec
     int left=area.x+(int)((int64_t)to.x*area.w/w),top=area.y+(int)((int64_t)to.y*area.h/h);
     to=(SDL_Rect){left,top,area.x+(int)((int64_t)(to.x+to.w)*area.w/w)-left,
         area.y+(int)((int64_t)(to.y+to.h)*area.h/h)-top};
+    if (scene_renderer.recording) flush_scene();
+    sprite_renderer.recording=color_pair.window && !scene_renderer.recording;
     return fy_sprite_draw(color_pair.device,&sprite_renderer,color_pair.targets[dst],
         color_pair.width,color_pair.height,texture,sw,sh,from,to);
 }
@@ -373,7 +389,8 @@ static int prepare_sprite(SurfaceView *s,bool keyed) {
     }
     int uploaded=0;
     if (s->sprite_dirty || s->sprite_keyed!=keyed) {
-        if (!fy_gpu_texture_upload_keyed(color_pair.device,s->sprite,s->width,s->height,SDL_PIXELFORMAT_RGB565,
+        flush_scene();
+        if (!fy_gpu_texture_upload_keyed(&color_pair,s->sprite,s->width,s->height,SDL_PIXELFORMAT_RGB565,
             s->pixels,s->pitch,keyed,s->key_low,s->key_high)) hle_fatal("Blt 上传失败：%s",SDL_GetError());
         s->sprite_dirty=0; s->sprite_keyed=keyed; uploaded=1;
     }
@@ -446,6 +463,7 @@ static void surface_blt(void) {
     }
     if (left || top || right!=(int32_t)w || bottom!=(int32_t)h)
         hle_fatal("GPU 部分矩形填充尚未实现 index=%d rect=%d,%d,%d,%d",i,left,top,right,bottom);
+    flush_scene();
     if (!fy_gpu_pair_clear(&color_pair,(unsigned)i,color)) hle_fatal("GPU 颜色填充失败：%s",SDL_GetError());
     DRAW_TRACE("[Surface] GPU 整面填充 index=%d RGB565=%04X\n",i,value&0xffff);
     RET(0,6);
@@ -459,6 +477,7 @@ static void surface_lock(void) {
         int w=surface_owner->mode_w,h=surface_owner->mode_h;
         void *pixels=hle_alloc(w*h*4);
         SDL_Surface *dst=pixels?SDL_CreateSurfaceFrom(w,h,SDL_PIXELFORMAT_RGB565,pixels,w*2):NULL;
+        flush_scene();
         if (!dst || !fy_gpu_pair_read_surface(&color_pair,i,dst))
             hle_fatal("菜单背景回读失败：%s",SDL_GetError());
         SDL_DestroySurface(dst);
@@ -503,9 +522,10 @@ static void surface_unlock(void) {
         if (left<right) {
             SDL_Rect src={0,0,right-left,bottom-top},dst={left,top,src.w,src.h};
             SDL_GPUTexture *tile=fy_gpu_texture_create(color_pair.device,src.w,src.h);
-            if (!tile || !fy_gpu_texture_upload(color_pair.device,tile,src.w,src.h,SDL_PIXELFORMAT_RGB565,data+top*w+left,w*2) ||
+            if (!tile || !fy_gpu_texture_upload(&color_pair,tile,src.w,src.h,SDL_PIXELFORMAT_RGB565,data+top*w+left,w*2) ||
                 !draw_ui_sprite(i,tile,src.w,src.h,src,dst))
                 hle_fatal("菜单像素回写失败：%s",SDL_GetError());
+            flush_sprites();
             SDL_ReleaseGPUTexture(color_pair.device,tile);
         }
         hle_free(surfaces[i].pixels);
@@ -513,7 +533,7 @@ static void surface_unlock(void) {
         RET(0,2);
     }
     /* 文字预绘制完成后，仅统计真实 Guest 写入的像素，验证栅格化已进入游戏缓冲。 */
-    if (surfaces[i].width==400 && surfaces[i].height==20) {
+    if (fy_draw_trace && (surfaces[i].width==400 && surfaces[i].height==20)) {
         unsigned ink=0;
         for (unsigned y=0;y<20;y++) {
             const uint16_t *row=(const uint16_t *)((const uint8_t *)surfaces[i].pixels+y*surfaces[i].pitch);
@@ -522,7 +542,7 @@ static void surface_unlock(void) {
         fprintf(stderr,"[文字离屏] 非零像素=%u/8000\n",ink);
     }
     /* 仅对纹理资源记录解锁时的像素统计；这属于无界面诊断，不进入正式高频绘制路径。 */
-    if (surfaces[i].cpu_caps&0x1000u) {
+    if (fy_draw_trace && (surfaces[i].cpu_caps&0x1000u)) {
         SurfaceView *s=&surfaces[i]; unsigned nonzero=0;
         for (unsigned y=0;y<s->height;y++) {
             const uint16_t *row=(const uint16_t *)((const uint8_t *)s->pixels+y*s->pitch);
@@ -591,7 +611,7 @@ static void surface_set_color_key(void) {
     if (key && (key[0]>key[1] || key[1]>0xffffu)) RET(E_INVALIDARG,3);
     surfaces[i].key_low=key?key[0]:0; surfaces[i].key_high=key?key[1]:0;
     surfaces[i].key_valid=key!=NULL; surfaces[i].sprite_dirty=1;
-    fprintf(stderr,"[Surface] 源色键=%04X-%04X 有效=%u\n",surfaces[i].key_low,surfaces[i].key_high,surfaces[i].key_valid); RET(0,3);
+    DRAW_TRACE("[Surface] 源色键=%04X-%04X 有效=%u\n",surfaces[i].key_low,surfaces[i].key_high,surfaces[i].key_valid); RET(0,3);
 }
 /* 当前实际 BltFast 为 CPU 离屏表面到 GPU 颜色目标的1:1带源色键合成。
  * 只在内容或色键变化时上传纹理；绘制复用 SDL 上游着色器、顶点缓冲和管线。 */
@@ -611,7 +631,7 @@ static void surface_blt_fast(void) {
         /* 原版光标每帧还会请求一张空的 64×64 表面。保留错误码，普通启动只记首次及累计次数。 */
         static unsigned empty_count;
         if (!fy_draw_trace && g_cur_func==0x0041be00 && dst==1 && src==2 &&
-            s->width==64 && s->height==64 && !l && !t && !rr && !b && ++empty_count>1) {
+            s->width==64 && s->height==64 && (l==0 || l==1) && t==l && !rr && !b && ++empty_count>1) {
             if (!(empty_count%3600)) fprintf(stderr,"[BltFast] 同一空矩形累计=%u\n",empty_count);
             RET(DDERR_INVALIDRECT,6);
         }
@@ -661,6 +681,7 @@ bool fy_resize_desktop_targets(int w,int h) {
     }
 
     /* 保留两张缓冲的 4:3 界面内容，避免停在静态菜单时切换后丢失画面。 */
+    flush_scene();
     SDL_GPUCommandBuffer *cmd=SDL_AcquireGPUCommandBuffer(device);
     if (!cmd) goto fail;
     SDL_Rect from=fy_view_rect(color_pair.width,color_pair.height,4,3);
@@ -704,10 +725,11 @@ fail:
  * 桌面模式独立提交交换链；无界面模式仍只验证离屏翻转。 */
 extern void fy_menu_test_step(void);
 static void surface_flip(void) {
+    flush_scene();
     int i=surface_index(A32(0));
     uint32_t override=A32(1),flags=A32(2);
     /* 只接受双缓冲链、默认或明确指定后缓冲，以及 WAIT/NOVSYNC 标志。
-     * 桌面模式由 SDL 默认 VSync 控制呈现节奏，离屏模式不等待显示刷新。 */
+     * 桌面模式由选定的交换链模式控制呈现节奏，离屏模式不等待显示刷新。 */
     if (i!=0 || !surfaces[1].refs || !color_pair.device ||
         (override && override!=hle_va(surfaces[1].view)) || (flags&~9u)) {
         hle_fatal("Flip 未支持请求 index=%d override=%08X flags=%08X",i,override,flags);
@@ -721,8 +743,8 @@ static void surface_flip(void) {
         Uint64 present_begin=SDL_GetTicksNS();
         if (!fy_gpu_pair_present(&color_pair)) hle_fatal("GPU 窗口呈现失败：%s",SDL_GetError());
         if (scene_completed_since_flip) scene_present_ns+=SDL_GetTicksNS()-present_begin;
-        extern void fy_battle_frame_presented(void);
-        if (color_pair.presented!=before) fy_battle_frame_presented();
+        extern void fy_battle_frame_presented(int scene);
+        if (color_pair.presented!=before) fy_battle_frame_presented(scene_completed_since_flip);
         /* 仅首帧和每120次提交输出统计，避免正式帧循环频繁打印。 */
         if (color_pair.presented!=before && (color_pair.presented==1 || color_pair.presented%120==0))
             fprintf(stderr,"[Flip 交换链] 已提交=%llu 跳过=%llu\n",
@@ -752,13 +774,18 @@ static void surface_flip(void) {
 #endif
         if (scene_flip_count==1) {
             start=now;
-            scene_draws_in_sample=0; scene_submit_ns=scene_present_ns=0;
+            extern void fy_report_logic_steps(void);
+            fy_report_logic_steps();
+            scene_draws_in_sample=0; scene_submit_ns=scene_present_ns=0; scene_renderer.submissions=0;
         }
         else if ((scene_flip_count-1)%120==0) {
             fprintf(stderr,"[三维统计] 帧=%u 最近120帧耗时=%llu毫秒 已创建管线=%u 提交=%u 提交耗时=%.1fms 呈现耗时=%.1fms\n",
                 scene_flip_count,(unsigned long long)(now-start),scene_renderer.created,
                 scene_draws_in_sample,scene_submit_ns/1000000.0,scene_present_ns/1000000.0);
-            scene_draws_in_sample=0; scene_submit_ns=scene_present_ns=0;
+            fprintf(stderr,"[三维批次] GPU提交=%u\n",scene_renderer.submissions);
+            extern void fy_report_logic_steps(void);
+            fy_report_logic_steps();
+            scene_draws_in_sample=0; scene_submit_ns=scene_present_ns=0; scene_renderer.submissions=0;
             start=now;
         }
         const char *number=getenv("FY_CAPTURE_SCENE_FLIP");
@@ -824,16 +851,19 @@ static void texture_load(void) {
     }
     SDL_GPUTexture *gpu=fy_gpu_texture_create(color_pair.device,src->width,src->height);
     if (!gpu) { if (new_pixels) hle_free(new_pixels); RET(E_OUTOFMEMORY,2); }
-    if (!fy_gpu_texture_upload_keyed(color_pair.device,gpu,src->width,src->height,
+    if (!fy_gpu_texture_upload_keyed(&color_pair,gpu,src->width,src->height,
         SDL_PIXELFORMAT_RGB565,src->pixels,src->pitch,keyed,low,high)) {
         SDL_ReleaseGPUTexture(color_pair.device,gpu); if (new_pixels) hle_free(new_pixels); RET(E_NOTIMPL,2);
     }
     if (new_pixels) dst->pixels=new_pixels;
     if (i!=j) memcpy(dst->pixels,src->pixels,(size_t)src->pitch*src->height);
-    if (dst->sprite) SDL_ReleaseGPUTexture(color_pair.device,dst->sprite);
+    if (dst->sprite) {
+        flush_scene();
+        SDL_ReleaseGPUTexture(color_pair.device,dst->sprite);
+    }
     dst->sprite=gpu; dst->sprite_dirty=0; dst->sprite_keyed=keyed;
     dst->key_valid=keyed; dst->key_low=low; dst->key_high=high;
-    fprintf(stderr,"[Texture2] 实际 RGB565 上传 %ux%u src=%d dst=%d\n",src->width,src->height,j,i);
+    DRAW_TRACE("[Texture2] 实际 RGB565 上传 %ux%u src=%d dst=%d\n",src->width,src->height,j,i);
     RET(0,2);
 }
 static void texture_unsupported(void) {
@@ -849,10 +879,10 @@ static void create_surface(void) {
     if (!out) RET(E_POINTER,4);
     *out=0;
     if (!desc || A32(0)!=hle_va(o->views+1) || desc[0]!=124 || A32(3) || !o->hwnd) RET(E_INVALIDARG,4);
-    fprintf(stderr,"[图形资源请求] DDSURFACEDESC2 size=%u flags=%08X caps=%08X width=%u height=%u backbuffers=%u logical=%ux%u/%u\n",desc[0],desc[1],desc[26],desc[3],desc[2],desc[5],o->mode_w,o->mode_h,o->mode_bits);
+    DRAW_TRACE("[图形资源请求] DDSURFACEDESC2 size=%u flags=%08X caps=%08X width=%u height=%u backbuffers=%u logical=%ux%u/%u\n",desc[0],desc[1],desc[26],desc[3],desc[2],desc[5],o->mode_w,o->mode_h,o->mode_bits);
     /* DDSD_PIXELFORMAT 表明原版明确指定像素布局；保留实际掩码供后续纹理接管。 */
     if ((desc[1]&0x1000u) && (desc[26]&0x1000u))
-        fprintf(stderr,"[纹理格式请求] size=%u flags=%08X fourcc=%08X bits=%u masks=%08X/%08X/%08X/%08X\n",
+        DRAW_TRACE("[纹理格式请求] size=%u flags=%08X fourcc=%08X bits=%u masks=%08X/%08X/%08X/%08X\n",
                 desc[18],desc[19],desc[20],desc[21],desc[22],desc[23],desc[24],desc[25]);
     if (!fy_gpu_boot_enabled) hle_fatal("CreateSurface 需要实际 SDL_GPU 资源，诊断模式不创建虚假表面");
     /* 游戏请求 D16 深度表面时，实际创建独立深度纹理，并提交一次深度初始化。
@@ -910,8 +940,8 @@ static void create_surface(void) {
             if (texture) view[1]=texture_table;
             surfaces[i]=(SurfaceView){.view=view,.refs=1,.width=w,.height=h,.pitch=pitch,.pixels=pixels,.cpu_caps=desc[26],.key_valid=keyed,.key_low=keyed?desc[16]:0,.key_high=keyed?desc[17]:0};
             *out=hle_va(view);
-            if (deferred) fprintf(stderr,"[Texture2 延迟分配] %ux%u VA=%08X（Load 前无像素存储）\n",w,h,*out);
-            fprintf(stderr,"[Surface] RGB565 %s %ux%u pitch=%u VA=%08X\n",texture?"纹理表面":"离屏表面",w,h,pitch,*out); RET(0,4);
+            if (deferred) DRAW_TRACE("[Texture2 延迟分配] %ux%u VA=%08X（Load 前无像素存储）\n",w,h,*out);
+            DRAW_TRACE("[Surface] RGB565 %s %ux%u pitch=%u VA=%08X\n",texture?"纹理表面":"离屏表面",w,h,pitch,*out); RET(0,4);
         }
         RET(E_OUTOFMEMORY,4);
     }
@@ -932,6 +962,10 @@ static void create_surface(void) {
         fprintf(stderr,"[交换链] 绑定失败：%s\n",SDL_GetError());
         fy_gpu_pair_destroy(&color_pair);
         hle_fatal("CreateSurface 无法绑定实际窗口");
+    }
+    if (window) {
+        extern void fy_configure_present(SDL_GPUDevice *,SDL_Window *);
+        fy_configure_present(color_pair.device,window);
     }
     for (int i=0;i<2;i++) {
         surfaces[i].view=hle_alloc(4);
@@ -1002,7 +1036,7 @@ static const uint8_t iid_viewport3[16]={0x61,0x3b,0xab,0xb0,0xd7,0x33,0xd1,0x11,
 #define LIGHT_STATE_COUNT 9
 static struct {
     uint32_t *view,refs; int target; Viewport *current;
-    bool scene_active; /* BeginScene 与 EndScene 成对出现；尚无绘制命令批处理。 */
+    bool scene_active; /* 场景内连续三维绘制共享一个批次。 */
     uint32_t scene_draws; /* 只统计成功提交的三维绘制，用于显式回读诊断。 */
     int textures[STAGE_COUNT]; /* 每级持有一个 Surface 引用，0 为未绑定。 */
     uint32_t rs[RENDER_STATE_COUNT], ls[LIGHT_STATE_COUNT], ts[STAGE_COUNT][STAGE_STATE_COUNT];
@@ -1145,6 +1179,7 @@ static void viewport_clear2(void) {
     SDL_GPUDepthStencilTargetInfo depth={.texture=(flags&2u)?surfaces[zi].depth:NULL,
         .clear_depth=z,.load_op=SDL_GPU_LOADOP_CLEAR,.store_op=SDL_GPU_STOREOP_STORE,
         .stencil_load_op=SDL_GPU_LOADOP_DONT_CARE,.stencil_store_op=SDL_GPU_STOREOP_DONT_CARE};
+    flush_scene();
     SDL_GPUCommandBuffer *cmd=SDL_AcquireGPUCommandBuffer(color_pair.device);
     if (!cmd) hle_fatal("Clear2 获取 GPU 命令失败：%s",SDL_GetError());
     SDL_GPURenderPass *pass=SDL_BeginGPURenderPass(cmd,(flags&1u)?&color:NULL,
@@ -1380,6 +1415,8 @@ static void device_release(void) {
     if(!n) {
         /* Device3 持有已添加视口的引用；销毁时解除归属，再释放颜色/深度目标。 */
         device3.current=NULL;
+        flush_scene();
+        scene_renderer.recording=false;
         device3.scene_active=false;
         /* 材质可以比设备存活更久，但旧设备的材质编号必须失效。 */
         for (size_t i=0;i<material_capacity;i++) materials[i].handle=0;
@@ -1448,11 +1485,14 @@ static void device_set_texture(void) {
             /* 创建并上传后才替换旧纹理，失败时不改变原绑定或旧资源。 */
             SDL_GPUTexture *gpu=fy_gpu_texture_create(color_pair.device,t->width,t->height);
             if (!gpu) RET(E_OUTOFMEMORY,3);
-            if (!fy_gpu_texture_upload_keyed(color_pair.device,gpu,t->width,t->height,
+            if (!fy_gpu_texture_upload_keyed(&color_pair,gpu,t->width,t->height,
                 SDL_PIXELFORMAT_RGB565,t->pixels,t->pitch,t->key_valid,t->key_low,t->key_high)) {
                 SDL_ReleaseGPUTexture(color_pair.device,gpu); RET(E_NOTIMPL,3);
             }
-            if (t->sprite) SDL_ReleaseGPUTexture(color_pair.device,t->sprite);
+            if (t->sprite) {
+                flush_scene();
+                SDL_ReleaseGPUTexture(color_pair.device,t->sprite);
+            }
             t->sprite=gpu; t->sprite_dirty=0; t->sprite_keyed=t->key_valid; uploaded=true;
         }
     }
@@ -1489,6 +1529,8 @@ void fy_present_after_fullscreen_switch(void) {
 static void device_begin_scene(void) {
     device_check();
     if (device3.scene_active) RET(D3DERR_SCENE_IN_SCENE,1);
+    flush_sprites();
+    scene_renderer.recording=true;
     device3.scene_active=true;
     device3.scene_draws=0;
     DRAW_TRACE("[Scene] BeginScene caller=%08X（逻辑生命周期）\n",g_cur_func);
@@ -1501,14 +1543,17 @@ static void capture_scene_once(void) {
     const char *path=getenv("FY_CAPTURE_3D");
     if (attempted || !path || !*path || !device3.scene_draws) return;
     attempted=true;
+    flush_scene();
     bool ok=fy_gpu_pair_capture_ppm(&color_pair,device3.target,path);
     fprintf(stderr,"[三维回读诊断] draws=%u capture=%s\n",device3.scene_draws,ok?"通过":"失败");
 }
 static void device_end_scene(void) {
     device_check();
     if (!device3.scene_active) RET(D3DERR_SCENE_NOT_IN_SCENE,1);
+    flush_scene();
     capture_scene_once();
     if(device3.scene_draws) scene_completed_since_flip=true;
+    scene_renderer.recording=false;
     device3.scene_active=false;
     DRAW_TRACE("[Scene] EndScene caller=%08X（逻辑生命周期）\n",g_cur_func);
     RET(0,1);
@@ -1542,8 +1587,13 @@ static bool draw_data_valid(const GuestLitVertex *v,uint32_t nv,
 /* 可选裁剪诊断：统计每个三角形是否完全处于同一齐次裁剪面之外。
  * 这是 CPU 参考分类，不代表 GPU 实际像素覆盖，也不修改顶点或渲染状态。 */
 static void trace_clip(const float m[16],const FYLitVertex *v,const uint16_t *idx,uint32_t ni) {
-    const char *enabled=getenv("FY_TRACE_SCENE_CLIP");
-    if (!enabled || strcmp(enabled,"1")) return;
+    /* 环境开关只在首次绘制读取，避免每笔绘制都进入运行库查询。 */
+    static int enabled=-1;
+    if (enabled<0) {
+        const char *value=getenv("FY_TRACE_SCENE_CLIP");
+        enabled=value && !strcmp(value,"1");
+    }
+    if (!enabled) return;
     uint32_t outside=0,inside=0,partial=0,planes[6]={0};
     for(uint32_t i=0;i<ni;i+=3) {
         unsigned both=63,any=0;
@@ -1571,8 +1621,9 @@ static void trace_clip(const float m[16],const FYLitVertex *v,const uint16_t *id
  * 保留十六进制浮点值，便于离线精确比较原版矩阵与顶点。 */
 static void trace_scene_inputs(uint32_t fvf,const float matrices[3][16],const FYLitVertex *vertices,
                                uint32_t nv,const FYSceneState *state) {
+    if (scene_flip_count || device3.scene_draws>=64) return;
     const char *enabled=getenv("FY_TRACE_SCENE_INPUTS");
-    if(!enabled || strcmp(enabled,"1") || scene_flip_count || device3.scene_draws>=64) return;
+    if(!enabled || strcmp(enabled,"1")) return;
     fprintf(stderr,"[场景输入] draw=%u fvf=%X viewport=%g,%g,%g,%g depth=%g,%g state=%u/%u/%u cull=%u\n",
         device3.scene_draws+1,fvf,state->viewport.x,state->viewport.y,state->viewport.w,state->viewport.h,
         state->viewport.min_depth,state->viewport.max_depth,state->z_enable,state->z_write,state->z_func,state->cull);
@@ -1698,19 +1749,12 @@ static void device_draw_indexed(void) {
         .color_key=ti && rs[41] && surfaces[ti].key_valid,
         .specular=rs[29]!=0,.alpha_blend=rs[27]!=0,.inverse_color=rs[20]==4,.keep_source=rs[19]==2,.additive=rs[20]==2,.scale_source=rs[19]==5,.square_source=rs[19]==3,
         .viewport={viewport.x+v->desc[1]*sx,viewport.y+v->desc[2]*sy,v->desc[3]*sx,v->desc[4]*sy,clip[4],clip[5]}};
-    /* 法线顶点没有漫反射色，使用当前材质和视口实际关联的活动方向光。
-     * 不修改 Guest 顶点；临时转换为与预光照路径相同的布局。 */
-    FYLitVertex *converted=NULL;
-    if (fvf==0x112 && (flags&0x10u)) {
-        /* DONOTLIGHT 只跳过光照，仍执行投影和纹理调制。无漫反射字段时白色保留原纹理。 */
-        const FYNormalVertex *normal=hle_ptr(va);
-        converted=malloc((size_t)nv*sizeof(*converted));
-        if(!converted) RET(E_OUTOFMEMORY,8);
-        for(uint32_t k=0;k<nv;k++) {
-            const FYNormalVertex *p=&normal[k];
-            converted[k]=(FYLitVertex){p->x,p->y,p->z,0,0xffffffffu,0,p->u,p->v};
-        }
-    } else if (fvf==0x112) {
+    /* 直接传入原始顶点，所有活动光源由 GPU 计算。 */
+    _Static_assert(LIGHT_COUNT==FY_GPU_LIGHTS,"着色器必须覆盖完整光源表");
+    Uint64 draw_begin=color_pair.window?SDL_GetTicksNS():0;
+    FYSceneUniform uniforms;
+    state.unlit=fvf==0x112 && (flags&0x10u);
+    if (fvf==0x112 && !state.unlit) {
         const FYNormalVertex *normal=hle_ptr(va);
         for(uint32_t k=0;k<nv;k++)
             if(!isfinite(normal[k].nx)||!isfinite(normal[k].ny)||!isfinite(normal[k].nz)) RET(E_INVALIDARG,8);
@@ -1733,11 +1777,12 @@ static void device_draw_indexed(void) {
             }
         }
         memcpy(lighting.diffuse,mf,16); memcpy(lighting.ambient,mf+4,12); memcpy(lighting.emissive,mf+12,12);
-        FYSceneLight active[LIGHT_COUNT]={0}; uint32_t count=0;
+        FYSceneLight active[LIGHT_COUNT]; uint32_t count=0;
         for(unsigned k=0;k<LIGHT_COUNT;k++) if(v->lights[k]) {
             const Light *l=&lights[k];
             if(!l->configured) hle_fatal("活动视口包含未配置光源");
             if(!(l->desc[19]&1)) continue;
+            active[count]=(FYSceneLight){0};
             active[count].no_specular=(l->desc[19]&2)!=0;
             if((l->desc[1]<1 || l->desc[1]>3) || (l->desc[19]&~3u)) hle_fatal("尚未支持活动光源类型=%u flags=%X",l->desc[1],l->desc[19]);
             memcpy(active[count].color,l->desc+2,12);
@@ -1764,25 +1809,16 @@ static void device_draw_indexed(void) {
                 memcpy(active[count].direction,l->desc+9,12);
             ++count;
         }
-        converted=malloc((size_t)nv*sizeof(*converted));
-        if(!converted) RET(E_OUTOFMEMORY,8);
-        if(!fy_scene_light(converted,normal,nv,matrices[0],&lighting,active,count)) {
-            fprintf(stderr,"[法线诊断] caller=%08X 顶点=%u 索引=%u 纹理=%d 光源=%u\n",g_cur_func,nv,ni,ti,count);
-            for (int row=0;row<4;row++) {
-                const float *m=matrices[0]+row*4;
-                fprintf(stderr,"[世界矩阵] %g %g %g %g\n",m[0],m[1],m[2],m[3]);
-            }
-            free(converted); hle_fatal("法线光照失败：%s",SDL_GetError());
-        }
-        DRAW_TRACE("[法线光照] material=%u active=%u ambient=%08X diffuse=%08X\n",
-                device3.ls[1],count,ambient,converted[0].diffuse);
+        if (!fy_scene_uniform(&uniforms,matrices[0],&lighting,active,count))
+            hle_fatal("光源参数无效：%s",SDL_GetError());
+        state.lighting=&uniforms;
+        state.light_count=count;
     }
-    trace_scene_inputs(fvf,matrices,converted?converted:hle_ptr(va),nv,&state);
-    trace_clip(mvp,converted?converted:hle_ptr(va),hle_ptr(ia),ni);
-    Uint64 draw_begin=color_pair.window?SDL_GetTicksNS():0;
+    trace_scene_inputs(fvf,matrices,hle_ptr(va),nv,&state);
+    trace_clip(mvp,hle_ptr(va),hle_ptr(ia),ni);
+
     bool submitted=fy_scene_draw(color_pair.device,&scene_renderer,color_pair.targets[device3.target],surfaces[zi].depth,
-                        ti?surfaces[ti].sprite:NULL,&state,mvp,converted?converted:hle_ptr(va),nv,hle_ptr(ia),ni);
-    free(converted);
+                        ti?surfaces[ti].sprite:NULL,&state,mvp,hle_ptr(va),nv,hle_ptr(ia),ni);
     if(!submitted) hle_fatal("DrawIndexedPrimitive GPU 提交失败：%s",SDL_GetError());
     if (draw_begin) {
         ++scene_draws_in_sample;
@@ -1791,11 +1827,12 @@ static void device_draw_indexed(void) {
     ++device3.scene_draws;
     /* 仅第一场景的显式逐笔诊断：每次回读都会等待 GPU，禁止在正式渲染中启用。
      * 调用者提前建立独立目录；限制数量避免无意产生无限文件。 */
-    const char *draw_dir=getenv("FY_CAPTURE_SCENE_DRAWS");
+    const char *draw_dir=scene_flip_count?NULL:getenv("FY_CAPTURE_SCENE_DRAWS");
     if(draw_dir && *draw_dir && scene_flip_count==0 && device3.scene_draws<=64) {
         char draw_path[1024];
         int n=snprintf(draw_path,sizeof(draw_path),"%s/draw-%03u.ppm",draw_dir,device3.scene_draws);
         if(n>0 && (size_t)n<sizeof(draw_path)) {
+            flush_scene();
             bool saved=fy_gpu_pair_capture_ppm(&color_pair,device3.target,draw_path);
             fprintf(stderr,"[逐笔回读] draw=%u capture=%s\n",device3.scene_draws,saved?"通过":"失败");
         }
@@ -2371,8 +2408,8 @@ int fy_ddraw_window_test(uint32_t hwnd) {
         SDL_GPUTexture *tex=fy_gpu_texture_create(color_pair.device,3,2);
         int texok=tex!=NULL;
         if (tex) {
-            texok &= !fy_gpu_texture_upload(color_pair.device,tex,3,2,SDL_PIXELFORMAT_RGB565,texels,5);
-            texok &= fy_gpu_texture_upload(color_pair.device,tex,3,2,SDL_PIXELFORMAT_RGB565,texels,8);
+            texok &= !fy_gpu_texture_upload(&color_pair,tex,3,2,SDL_PIXELFORMAT_RGB565,texels,5);
+            texok &= fy_gpu_texture_upload(&color_pair,tex,3,2,SDL_PIXELFORMAT_RGB565,texels,8);
             for (unsigned k=0;k<6;k++) {
                 Uint8 pixel[4]={0};
                 texok &= fy_gpu_texture_read(color_pair.device,tex,k%3,k/3,pixel) && !memcmp(pixel,expected[k],4);

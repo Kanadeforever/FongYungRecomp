@@ -44,6 +44,7 @@ RUNTIME = (
     "gpu_scene.c", "gpu_scene.h", "gpu_sprite.c", "gpu_sprite.h", "gpu_targets.c",
     "gpu_targets.h", "ifc_mouse_hle.c", "locale_hle.c", "mixer_hle.c",
     "mmio_test.c", "text_codec.c", "text_codec.h", "windows_start.c",
+    "shaders/pack565.comp", "shaders/rgb565.comp", "shaders/rgb565_spv.h",
     "shaders/specular.frag", "shaders/specular.vert", "shaders/specular_spv.h",
 )
 

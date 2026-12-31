@@ -128,6 +128,28 @@ def apply_exploration_camera(directory, sources):
         raise ValueError("无法定位探索镜头的观察矩阵或跟随入口")
 
 
+def apply_render_clock(directory, sources):
+    # 原版按槽轮询。仅接管已启用的绘制回调，逻辑、音轨和剧情仍走原计时器。
+    site = "L_0042A92D:\n"
+    for name in sources:
+        path = directory / name
+        text = path.read_text(encoding="utf-8")
+        if text.count(site) != 1:
+            continue
+        if not all(label in text for label in ("L_0042A952:", "L_0042A958:", "0x0042A953: call edi")):
+            raise ValueError("绘制分派位置不匹配")
+        text = text.replace(site, site + """    if (edi == 0x004A3930u) {
+        extern int fy_render_due(void);
+        int due = fy_render_due();
+        if (due == 0) goto L_0042A958;
+        if (due > 0) goto L_0042A952;
+    }
+""")
+        path.write_text(text, encoding="utf-8")
+        return
+    raise ValueError("无法定位原版绘制计时器")
+
+
 def apply_random_encounter_switch(directory, sources):
     # 只跳过由探索移动触发的随机判定。事件动作和开发菜单仍可调用 004AABF0。
     site = "    RECOMP_CALL(sub_004AAA10); /* 0x004AA3DE: call 0x4aaa10 */"
@@ -198,11 +220,16 @@ def main():
     parser.add_argument('--sample', choices=tuple(SAMPLE_DIGESTS), default='original', help='明确选择原始档案或用户完整资产中的现成 EXE')
     parser.add_argument('--cc', default='clang' if sys.platform=='win32' else 'gcc')
     parser.add_argument('--jobs', type=int, choices=range(1, 9), default=2)
-    parser.add_argument('--optimization', choices=('0', '2'), default='0')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--optimization', choices=('0', '2'))
+    modes.add_argument('--variant', choices=('release','debug','profile'))
     parser.add_argument('--gpu-test', action='store_true', help='额外执行真实 GPU 表面生命周期和启动诊断（不等于游戏绘制）')
     parser.add_argument('--desktop', action='store_true', help='构建含宿主真实视频后端的实验程序；默认仍为无界面回归')
     parser.add_argument("--build-only", action="store_true", help="仅生成并链接本地程序，不执行无资产启动诊断")
     args = parser.parse_args()
+    if not args.variant:
+        args.variant = 'release' if args.optimization == '2' else 'debug'
+    args.optimization = '0' if args.variant == 'debug' else '2'
     windows = sys.platform == 'win32'
     if sys.platform not in ('linux', 'win32') or sys.maxsize < 2**32:
         parser.error('需要 Linux 或 Windows x64 环境。')
@@ -259,7 +286,7 @@ def main():
         print("正在生成可编译的游戏代码",flush=True)
         print("[progress] 55",flush=True)
     subprocess.run([sys.executable, str(TOOLS/'lift_driver.py'), 'current', str(exe), str(catalog), str(out/'gaps.json'), str(upstream), str(gen)], check=True)
-    result = {'scope': 'x64 静态重编译启动探针', 'platform': sys.platform, 'sample': args.sample, 'sample_sha256': sample.sha256, 'optimization': args.optimization, 'desktop': args.desktop, 'units': [], 'linked': False, 'runs': {}}
+    result = {'scope': 'x64 静态重编译启动探针', 'platform': sys.platform, 'sample': args.sample, 'sample_sha256': sample.sha256, 'variant': args.variant, 'optimization': args.optimization, 'desktop': args.desktop, 'units': [], 'linked': False, 'runs': {}}
     manifest = out/'report.json'
     report = json.loads((gen/'report.json').read_text(encoding='utf-8'))
     if report['engine'] != 'current' or report['status'] != 'GENERATED' or report['dispatch_entries'] != 6632:
@@ -286,6 +313,7 @@ def main():
     apply_scene_far_clip(src, report["sources"])
     apply_exploration_movement(src, report["sources"])
     apply_exploration_camera(src, report["sources"])
+    apply_render_clock(src, report["sources"])
     apply_random_encounter_switch(src, report["sources"])
     apply_local_media_route(src, report["sources"])
     # 修改派生头文件中的间接分派缺失分支，避免上游默认返回零后继续运行。
@@ -328,6 +356,8 @@ def main():
     obj = out/'objects'
     obj.mkdir(exist_ok=True)
     flags = ['-std=gnu11', '-m64', '-O'+args.optimization, '-fno-strict-aliasing', '-DRECOMP_TRACE', '-DFY_SAMPLE_PROVIDED='+str(int(args.sample == 'provided')), '-I'+str(inc), '-I'+str(hlecopy), '-I'+str(sdl_include), '-I'+str(sdl_include.parent/'src/render/gpu/shaders'), *['-I'+str(p) for p in ft_include], '-pthread']
+    if args.variant!='release':
+        flags.extend(['-g','-fno-omit-frame-pointer'])
     def compile_one(path):
         target = obj/(path.stem+'.o')
         target.unlink(missing_ok=True)

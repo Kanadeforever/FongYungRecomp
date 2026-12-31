@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#version 450
+// 每个工作组处理 8×8 个像素，奇数宽度的行尾补齐到四字节。
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) readonly buffer Source { uint words[]; } src;
+layout(set=1,binding=0,rgba8) uniform writeonly image2D target;
+layout(set=2,binding=0) uniform Params { uvec4 sizeKey; } params;
+void main() {
+    uvec2 xy=gl_GlobalInvocationID.xy;
+    if (any(greaterThanEqual(xy,params.sizeKey.xy))) return;
+    uint stride=(params.sizeKey.x+1u)/2u;
+    uint packed=src.words[xy.y*stride+xy.x/2u];
+    uint px=(packed>>((xy.x&1u)*16u))&65535u;
+    // 使用原始十六位数值判断色键，关闭时下界大于上界。
+    bool clear=px>=params.sizeKey.z && px<=params.sizeKey.w;
+    uvec3 rgb=uvec3(px>>11u,(px>>5u)&63u,px&31u);
+    rgb=rgb*255u/uvec3(31u,63u,31u);
+    imageStore(target,ivec2(xy),vec4(vec3(rgb)/255.0,clear?0.0:1.0));
+}

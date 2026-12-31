@@ -2,6 +2,7 @@
 /* 首个 SDL_GPU 颜色目标验证：用实际渲染通道清屏，随后拷贝两个像素，
  * 通过 Fence 等待 GPU 完成。验证仅在诊断阶段执行，正式帧循环不能同步回读。 */
 #include "gpu_targets.h"
+#include "shaders/rgb565_spv.h"
 #include <stdio.h>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -17,6 +18,11 @@ void fy_gpu_pair_destroy(FYColorPair *pair) {
         /* 交换链依赖窗口及设备，先解除绑定再释放颜色目标。 */
         fy_gpu_pair_release_window(pair);
         for (unsigned i=0;i<2;i++) if (pair->targets[i]) SDL_ReleaseGPUTexture(pair->device,pair->targets[i]);
+        if (pair->pack) SDL_ReleaseGPUComputePipeline(pair->device,pair->pack);
+        if (pair->screen_sampler) SDL_ReleaseGPUSampler(pair->device,pair->screen_sampler);
+        if (pair->unpack) SDL_ReleaseGPUComputePipeline(pair->device,pair->unpack);
+        if (pair->upload) SDL_ReleaseGPUTransferBuffer(pair->device,pair->upload);
+        if (pair->packed) SDL_ReleaseGPUBuffer(pair->device,pair->packed);
         SDL_DestroyGPUDevice(pair->device);
     }
     memset(pair,0,sizeof(*pair));
@@ -55,7 +61,7 @@ bool fy_gpu_pair_claim_window(FYColorPair *pair, SDL_Window *window) {
         return SDL_SetError("交换链绑定参数无效");
     if (!SDL_ClaimWindowForGPUDevice(pair->device,window)) return false;
     pair->window=window;
-    fprintf(stderr,"[交换链] 已绑定 SDL 窗口，使用 SDR/VSync\n");
+    fprintf(stderr,"[交换链] 已绑定 SDL 窗口，初始模式 SDR/VSync\n");
     return true;
 }
 void fy_gpu_pair_release_window(FYColorPair *pair) {
@@ -151,16 +157,49 @@ done:
     return ok;
 }
 
-/* 一次性首帧回读。保留 GPU 行对齐，逐行去除填充和 Alpha；
- * PPM 只是本地诊断格式，不引入新的图像编码库，也不加入正式渲染循环。 */
+/* 锁定逻辑表面时只读回目标尺寸的 RGB565 数据。
+ * 独立 PPM 截图保留原始尺寸与颜色，方便检查渲染结果。 */
+static bool pack_surface(FYColorPair *pair,unsigned index,SDL_GPUCommandBuffer *cmd,
+                         SDL_GPUBuffer *output,SDL_Surface *target) {
+    // 计算管线按设备复用。使用 texelFetch，采样位置由着色器按逻辑尺寸确定。
+    SDL_GPUDevice *dev=pair->device;
+    if (!pair->pack) {
+        SDL_GPUComputePipelineCreateInfo info={.code=(const Uint8*)pack565_spv,.code_size=sizeof(pack565_spv),
+            .entrypoint="main",.format=SDL_GPU_SHADERFORMAT_SPIRV,.num_samplers=1,
+            .num_readwrite_storage_buffers=1,.num_uniform_buffers=1,.threadcount_x=8,.threadcount_y=8,.threadcount_z=1};
+        pair->pack=SDL_CreateGPUComputePipeline(dev,&info);
+        if (!pair->pack) return false;
+    }
+    if (!pair->screen_sampler) {
+        SDL_GPUSamplerCreateInfo sampler={.min_filter=SDL_GPU_FILTER_NEAREST,.mag_filter=SDL_GPU_FILTER_NEAREST};
+        pair->screen_sampler=SDL_CreateGPUSampler(dev,&sampler);
+        if (!pair->screen_sampler) return false;
+    }
+    SDL_GPUStorageBufferReadWriteBinding dst={.buffer=output};
+    SDL_GPUComputePass *pass=SDL_BeginGPUComputePass(cmd,NULL,0,&dst,1);
+    if (!pass) return false;
+    SDL_BindGPUComputePipeline(pass,pair->pack);
+    SDL_GPUTextureSamplerBinding src={.texture=pair->targets[index],.sampler=pair->screen_sampler};
+    SDL_BindGPUComputeSamplers(pass,0,&src,1);
+    SDL_Rect rect=fy_view_rect(pair->width,pair->height,target->w,target->h);
+    int params[8]={rect.x,rect.y,rect.w,rect.h,target->w,target->h};
+    SDL_PushGPUComputeUniformData(cmd,0,params,sizeof(params));
+    SDL_DispatchGPUCompute(pass,(target->w+15)/16,(target->h+7)/8,1);
+    SDL_EndGPUComputePass(pass);
+    return true;
+}
+
 static bool read_target(FYColorPair *pair,unsigned index,const char *path,SDL_Surface *target) {
     if (!pair || !pair->device || index>=2 || !pair->targets[index] || (!path && !target) ||
         !pair->width || !pair->height) return false;
     SDL_GPUDevice *dev=pair->device;
     /* 传输缓冲的尺寸为 Uint32。桌面模式不预设固定的显示器尺寸上限。 */
-    Uint64 row_bytes=((Uint64)pair->width*4+255)&~255ULL;
-    if (row_bytes>INT32_MAX || row_bytes*pair->height>UINT32_MAX) return false;
-    Uint32 pitch=(Uint32)row_bytes,bytes=pitch*pair->height;
+    if (target && (target->format!=SDL_PIXELFORMAT_RGB565 || target->w<=0 || target->h<=0)) return false;
+    Uint64 row_bytes=target?((Uint64)target->w*2+3)&~3ULL:((Uint64)pair->width*4+255)&~255ULL;
+    Uint32 rows=target?(Uint32)target->h:pair->height;
+    if (row_bytes>INT32_MAX || row_bytes*rows>UINT32_MAX) return false;
+    Uint32 pitch=(Uint32)row_bytes,bytes=pitch*rows;
+    SDL_GPUBuffer *packed=NULL;
     SDL_GPUTransferBufferCreateInfo info={.usage=SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,.size=bytes};
     SDL_GPUTransferBuffer *buffer=SDL_CreateGPUTransferBuffer(dev,&info);
     SDL_GPUCommandBuffer *cmd=NULL;
@@ -172,26 +211,33 @@ static bool read_target(FYColorPair *pair,unsigned index,const char *path,SDL_Su
     if (!buffer) goto done;
     cmd=SDL_AcquireGPUCommandBuffer(dev);
     if (!cmd) goto done;
+    if (target) {
+        SDL_GPUBufferCreateInfo storage={.usage=SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,.size=bytes};
+        packed=SDL_CreateGPUBuffer(dev,&storage);
+        if (!packed || !pack_surface(pair,index,cmd,packed,target)) goto done;
+    }
     SDL_GPUCopyPass *copy=SDL_BeginGPUCopyPass(cmd);
     if (!copy) goto done;
-    SDL_GPUTextureRegion from={.texture=pair->targets[index],.w=pair->width,.h=pair->height,.d=1};
-    SDL_GPUTextureTransferInfo to={.transfer_buffer=buffer,.pixels_per_row=pitch/4u,.rows_per_layer=pair->height};
-    SDL_DownloadFromGPUTexture(copy,&from,&to);
+    if (target) {
+        SDL_GPUBufferRegion from={.buffer=packed,.size=bytes};
+        SDL_GPUTransferBufferLocation to={.transfer_buffer=buffer};
+        SDL_DownloadFromGPUBuffer(copy,&from,&to);
+    } else {
+        SDL_GPUTextureRegion from={.texture=pair->targets[index],.w=pair->width,.h=pair->height,.d=1};
+        SDL_GPUTextureTransferInfo to={.transfer_buffer=buffer,.pixels_per_row=pitch/4u,.rows_per_layer=pair->height};
+        SDL_DownloadFromGPUTexture(copy,&from,&to);
+    }
     SDL_EndGPUCopyPass(copy);
     fence=SDL_SubmitGPUCommandBufferAndAcquireFence(cmd);
     cmd=NULL;
     if (!fence || !SDL_WaitForGPUFences(dev,true,&fence,1)) goto done;
     mapped=SDL_MapGPUTransferBuffer(dev,buffer,false);
     if (!mapped) goto done;
-    /* 原版菜单按逻辑尺寸截取背景。仅显式锁定时等待 GPU 并缩回 RGB565。 */
+    // 来宾锁定后会立即读像素，此处只复制已完成缩放和打包的行。
     if (target) {
-        SDL_Surface *src=SDL_CreateSurfaceFrom(pair->width,pair->height,SDL_PIXELFORMAT_RGBA32,(void *)mapped,pitch);
-        if (src) {
-            SDL_Rect source=fy_view_rect(pair->width,pair->height,target->w,target->h);
-            ok=SDL_SetSurfaceBlendMode(src,SDL_BLENDMODE_NONE) &&
-               SDL_BlitSurfaceScaled(src,&source,target,NULL,SDL_SCALEMODE_NEAREST);
-            SDL_DestroySurface(src);
-        }
+        for (Uint32 y=0;y<rows;y++)
+            memcpy((Uint8*)target->pixels+(size_t)y*target->pitch,mapped+(size_t)y*pitch,target->w*2);
+        ok=true;
         goto done;
     }
     row=SDL_malloc(pair->width*3u);
@@ -219,6 +265,7 @@ done:
     if (file && fclose(file)!=0) ok=false;
     if (created && !ok) remove(path);
     SDL_free(row);
+    if (packed) SDL_ReleaseGPUBuffer(dev,packed);
     if (mapped) SDL_UnmapGPUTransferBuffer(dev,buffer);
     if (cmd) SDL_CancelGPUCommandBuffer(cmd);
     if (fence) SDL_ReleaseGPUFence(dev,fence);
@@ -287,60 +334,75 @@ done:
 SDL_GPUTexture *fy_gpu_texture_create(SDL_GPUDevice *device, Uint32 width, Uint32 height) {
     if (!device || !width || !height || width>4096 || height>4096 ||
         !SDL_GPUTextureSupportsFormat(device,SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-            SDL_GPU_TEXTURETYPE_2D,SDL_GPU_TEXTUREUSAGE_SAMPLER)) return NULL;
+            SDL_GPU_TEXTURETYPE_2D,SDL_GPU_TEXTUREUSAGE_SAMPLER|SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) return NULL;
     SDL_GPUTextureCreateInfo info={.type=SDL_GPU_TEXTURETYPE_2D,.format=SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-        .usage=SDL_GPU_TEXTUREUSAGE_SAMPLER,.width=width,.height=height,.layer_count_or_depth=1,
+        .usage=SDL_GPU_TEXTUREUSAGE_SAMPLER|SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE,.width=width,.height=height,.layer_count_or_depth=1,
         .num_levels=1,.sample_count=SDL_GPU_SAMPLECOUNT_1};
     return SDL_CreateGPUTexture(device,&info);
 }
-/* 使用 SDL 自带像素格式转换，避免为每种原版通道布局重复实现位操作。
- * 传输行距按256字节对齐，同时照顾 Vulkan 与未来 D3D12；不在每帧重传静态纹理。 */
-bool fy_gpu_texture_upload_keyed(SDL_GPUDevice *device, SDL_GPUTexture *texture, Uint32 width, Uint32 height,
+/* 保留原版 RGB565 字节和行跨度，交给计算着色器展开颜色和处理色键。 */
+bool fy_gpu_texture_upload_keyed(FYColorPair *pair, SDL_GPUTexture *texture, Uint32 width, Uint32 height,
                            SDL_PixelFormat format, const void *pixels, Uint32 pitch, bool keyed, Uint32 low, Uint32 high) {
+    SDL_GPUDevice *device=pair?pair->device:NULL;
     if (!device || !texture || !pixels || !width || !height || width>4096 || height>4096 ||
         format!=SDL_PIXELFORMAT_RGB565 || pitch<width*2 || pitch>INT32_MAX || (keyed && (low>high || high>0xffffu))) return false;
-    Uint32 dst_pitch=(width*4+255u)&~255u;
-    SDL_GPUTransferBufferCreateInfo info={.usage=SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,.size=dst_pitch*height};
-    SDL_GPUTransferBuffer *buffer=SDL_CreateGPUTransferBuffer(device,&info);
-    SDL_GPUCommandBuffer *cmd=NULL;
-    bool ok=false;
-    if (!buffer) return false;
-    void *mapped=SDL_MapGPUTransferBuffer(device,buffer,false);
-    if (!mapped) goto done;
-    /* 输入可含行尾填充；仅转换有效像素，输出填充清零以避免读取未初始化数据。 */
-    memset(mapped,0,info.size);
-    bool converted=SDL_ConvertPixels((int)width,(int)height,format,pixels,(int)pitch,
-        SDL_PIXELFORMAT_RGBA32,mapped,(int)dst_pitch);
-    /* 色键比较使用原始16位值，不能在转换成 RGBA8 后再近似比较颜色。 */
-    if (converted && keyed) for (Uint32 y=0;y<height;y++) {
-        const Uint8 *src=(const Uint8*)pixels+(size_t)y*pitch;
-        Uint8 *dst=(Uint8*)mapped+(size_t)y*dst_pitch;
-        for (Uint32 x=0;x<width;x++) {
-            Uint32 px=(Uint32)src[x*2]|((Uint32)src[x*2+1]<<8);
-            if (px>=low && px<=high) dst[x*4+3]=0;
-        }
+    /* 两个 RGB565 像素装进一个无符号整数，主机只复制原始字节。 */
+    Uint32 row=(width*2+3u)&~3u,bytes=row*height;
+    if (!pair->unpack) {
+        SDL_GPUComputePipelineCreateInfo info={
+            .code=(const Uint8*)rgb565_spv,.code_size=sizeof(rgb565_spv),
+            .entrypoint="main",.format=SDL_GPU_SHADERFORMAT_SPIRV,
+            .num_readonly_storage_buffers=1,.num_readwrite_storage_textures=1,
+            .num_uniform_buffers=1,.threadcount_x=8,.threadcount_y=8,.threadcount_z=1};
+        pair->unpack=SDL_CreateGPUComputePipeline(device,&info);
+        if (!pair->unpack) return false;
     }
-    SDL_UnmapGPUTransferBuffer(device,buffer);
-    if (!converted) goto done;
-    cmd=SDL_AcquireGPUCommandBuffer(device);
-    if (!cmd) goto done;
-    SDL_GPUCopyPass *pass=SDL_BeginGPUCopyPass(cmd);
-    if (!pass) goto done;
-    SDL_GPUTextureTransferInfo src={.transfer_buffer=buffer,.pixels_per_row=dst_pitch/4,.rows_per_layer=height};
-    SDL_GPUTextureRegion region={.texture=texture,.w=width,.h=height,.d=1};
-    SDL_UploadToGPUTexture(pass,&src,&region,false);
-    SDL_EndGPUCopyPass(pass);
-    ok=SDL_SubmitGPUCommandBuffer(cmd); cmd=NULL;
-done:
-    /* 提交后 SDL 延迟回收仍被命令使用的传输缓冲，无需阻塞等待。 */
-    if (cmd) SDL_CancelGPUCommandBuffer(cmd);
-    SDL_ReleaseGPUTransferBuffer(device,buffer);
-    return ok;
+    // 两块缓冲都创建成功后才替换，旧命令使用的资源由 SDL 延迟释放。
+    if (bytes>pair->capacity) {
+        SDL_GPUTransferBufferCreateInfo transfer={.usage=SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,.size=bytes};
+        SDL_GPUBufferCreateInfo storage={.usage=SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,.size=bytes};
+        SDL_GPUTransferBuffer *upload=SDL_CreateGPUTransferBuffer(device,&transfer);
+        if (!upload) return false;
+        SDL_GPUBuffer *packed=SDL_CreateGPUBuffer(device,&storage);
+        if (!packed) { SDL_ReleaseGPUTransferBuffer(device,upload); return false; }
+        if (pair->upload) SDL_ReleaseGPUTransferBuffer(device,pair->upload);
+        if (pair->packed) SDL_ReleaseGPUBuffer(device,pair->packed);
+        pair->upload=upload;
+        pair->packed=packed;
+        pair->capacity=bytes;
+    }
+    Uint8 *mapped=SDL_MapGPUTransferBuffer(device,pair->upload,true);
+    if (!mapped) return false;
+    if (pitch==row && row==width*2) memcpy(mapped,pixels,bytes);
+    else for (Uint32 y=0;y<height;y++) {
+        Uint8 *dst=mapped+y*row;
+        memcpy(dst,(const Uint8*)pixels+(size_t)y*pitch,width*2);
+        if (width&1) memset(dst+width*2,0,2);
+    }
+    SDL_UnmapGPUTransferBuffer(device,pair->upload);
+    SDL_GPUCommandBuffer *cmd=SDL_AcquireGPUCommandBuffer(device);
+    if (!cmd) return false;
+    SDL_GPUCopyPass *copy=SDL_BeginGPUCopyPass(cmd);
+    if (!copy) { SDL_CancelGPUCommandBuffer(cmd); return false; }
+    SDL_GPUTransferBufferLocation src={.transfer_buffer=pair->upload};
+    SDL_GPUBufferRegion dst={.buffer=pair->packed,.size=bytes};
+    SDL_UploadToGPUBuffer(copy,&src,&dst,true);
+    SDL_EndGPUCopyPass(copy);
+    // 颜色展开和源色键比较一次完成，直接写入后续绘制要采样的纹理。
+    SDL_GPUStorageTextureReadWriteBinding output={.texture=texture};
+    SDL_GPUComputePass *pass=SDL_BeginGPUComputePass(cmd,&output,1,NULL,0);
+    if (!pass) { SDL_CancelGPUCommandBuffer(cmd); return false; }
+    SDL_BindGPUComputePipeline(pass,pair->unpack);
+    SDL_BindGPUComputeStorageBuffers(pass,0,&pair->packed,1);
+    Uint32 params[]={width,height,keyed?low:1,keyed?high:0};
+    SDL_PushGPUComputeUniformData(cmd,0,params,sizeof(params));
+    SDL_DispatchGPUCompute(pass,(width+7)/8,(height+7)/8,1);
+    SDL_EndGPUComputePass(pass);
+    return SDL_SubmitGPUCommandBuffer(cmd);
 }
-/* 原有不带色键的上传入口继续共用上述 SDL 转换和传输路径。 */
-bool fy_gpu_texture_upload(SDL_GPUDevice *device, SDL_GPUTexture *texture, Uint32 width, Uint32 height,
+bool fy_gpu_texture_upload(FYColorPair *pair, SDL_GPUTexture *texture, Uint32 width, Uint32 height,
                            SDL_PixelFormat format, const void *pixels, Uint32 pitch) {
-    return fy_gpu_texture_upload_keyed(device,texture,width,height,format,pixels,pitch,false,0,0);
+    return fy_gpu_texture_upload_keyed(pair,texture,width,height,format,pixels,pitch,false,0,0);
 }
 /* 仅用于诊断回归：对采样纹理提交一次像素下载并等待 Fence。 */
 bool fy_gpu_texture_read(SDL_GPUDevice *device, SDL_GPUTexture *texture, Uint32 x, Uint32 y, Uint8 rgba[4]) {

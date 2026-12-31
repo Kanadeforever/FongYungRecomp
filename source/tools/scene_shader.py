@@ -110,7 +110,10 @@ def compile_specular_shaders():
     temp = source.parent / ".build/specular-shaders"
     temp.mkdir(parents=True, exist_ok=True)
     variants = (
-        ("specular_vert", "specular.vert", ()),
+        ("specular_vert", "specular.vert", ("-Os",)),
+        ("many_lights", "specular.vert", ("-Os", "-DMANY_LIGHTS")),
+        ("pack565", "pack565.comp", ("-Os",)),
+        ("rgb565", "rgb565.comp", ("-Os",)),
         ("specular_frag", "specular.frag", ()),
         ("specular_texture", "specular.frag", ("-DTEXTURED=1",)),
         ("specular_keyed", "specular.frag", ("-DTEXTURED=1", "-DKEYED=1")),
@@ -118,17 +121,24 @@ def compile_specular_shaders():
     rows = ["/* SPDX-License-Identifier: GPL-3.0-only */",
             "/* 由同目录 GLSL 编译。生成命令见工具说明。 */",
             "#ifndef FY_SPECULAR_SPV_H", "#define FY_SPECULAR_SPV_H", "#include <stdint.h>"]
+    compute=[rows[0],"/* 由 RGB565 上传和回读计算着色器生成。 */"]
     for name, filename, defines in variants:
         binary = temp / (name + ".spv")
         # SDL GPU 使用 SPIR-V，编译器失败时保留上一次可用头文件。
         subprocess.run(["glslangValidator", "-V", *defines, str(shaders / filename), "-o", str(binary)], check=True)
         data = binary.read_bytes()
         words = struct.unpack(f"<{len(data)//4}I", data)
-        rows.append(f"static const uint32_t {name}_spv[]={{")
+        # 纹理转换模块独立编译，只引入计算着色器，避免重复嵌入三维管线。
+        block = [f"static const uint32_t {name}_spv[]={{"]
         for i in range(0,len(words),8):
-            rows.append("    "+",".join(f"0x{x:08x}" for x in words[i:i+8])+",")
-        rows.append("};")
+            block.append("    "+",".join(f"0x{x:08x}" for x in words[i:i+8])+",")
+        block.append("};")
+        if name in ("rgb565","pack565"):
+            compute.extend(block)
+        else:
+            rows.extend(block)
     rows.append("#endif")
+    (shaders / "rgb565_spv.h").write_text("\n".join(compute)+"\n", encoding="utf-8", newline="\r\n")
     (shaders / "specular_spv.h").write_text("\n".join(rows)+"\n", encoding="utf-8", newline="\r\n")
 
 

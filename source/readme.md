@@ -12,15 +12,33 @@
 source\build_all.bat "D:\Games\FongYung"
 ```
 
-本机已有 64 位 Python 3.10 以上、MinGW-w64 x64 GCC/G++、CMake 和 Ninja 时，在能找到这些程序的终端运行以下命令。必须使用 GNU ABI。首次构建下载并校验依赖，默认 O0 用于调试。
+本机已有 64 位 Python 3.10 以上、MinGW-w64 x64 GCC/G++、CMake 和 Ninja 时，在能找到这些程序的终端运行以下命令。必须使用 GNU ABI。首次构建下载并校验依赖，Windows 开发目录默认生成调试版，玩家构建包默认生成正式版。
 
 ```bat
 python -X utf8 source/build.py build "D:\Games\FongYung" --cc gcc
 ```
 
-默认使用游戏目录下的 FongYung.exe，可用 `--exe` 指定匹配的构建样本，`--font` 指定繁中字体，`--jobs 4` 指定并发数。默认不导入已有存档。若 .local 下的同名样本目录已存在，先备份并移走，以免覆盖测试存档。
+默认使用游戏目录下的 FongYung.exe，可用 `--exe` 指定匹配的构建样本，`--font` 指定繁中字体，`--jobs 4` 指定并发数。默认不导入已有存档。Windows 重复构建时，如果 .local 下已有同一样本的有效测试目录，默认仅更新程序和报告。需要重新导入资产或存档时先备份并移走该目录。
 
 音轨解码器的固定上游源码随包提供，解压并校验哈希后放入构建目录。目标机器不需要解码 DLL。请将 44.1 kHz 双声道 Vorbis 放在 assets/music/Track02.ogg 至 Track29.ogg，保留光盘编号，不要从 01 重新编号。音轨和对白测试见 tools/使用说明.md。
+
+## Windows 三种构建方式
+
+| 参数 | 编译与符号 | 用途 |
+| --- | --- | --- |
+| `--variant debug` | O0，内嵌 DWARF 4，保留栈帧 | 开发目录默认值，便于逐行调试 |
+| `--variant release` | O2，链接时移除符号 | 玩家构建包默认值，日常游玩 |
+| `--variant profile` | O2，内嵌 DWARF 4，保留栈帧 | 按需分析热点，开发目录另存同次构建的 `release/FongYungRecomp.debug` |
+
+在项目根目录执行 `source\build_all.bat` 即可完成日常交付。开发目录的 `release/` 下同时生成调试版 EXE 和玩家 ZIP。ZIP 中的构建器在玩家本机编译正式版。需要指定模式时，游戏路径放在选项之前，以下命令任选一条。
+
+```bat
+source\build_all.bat "D:\Games\FongYung" --variant debug
+source\build_all.bat "D:\Games\FongYung" --variant release
+source\build_all.bat "D:\Games\FongYung" --variant profile
+```
+
+使用 Python 入口也可以在 build 命令后追加同样的参数。旧参数 `--optimization 0`、`--optimization 2` 分别对应 debug、release，与 `--variant` 互斥。调试时使用支持 DWARF 的 GDB 或 addr2line，保留该次构建的源码和生成目录。分析版独立符号应与同次 EXE 一起归档。运行参数 `--dev` 只控制开发菜单。
 
 ## 产物与回归
 
@@ -75,3 +93,9 @@ python -X utf8 source/build.py build "D:\Games\FongYung" --cc gcc
 
 测试使用本地环回 HTTP 服务模拟截断、Range、不可用来源及错误校验。公网可用性以目标网络的实测为准。
 
+
+## 性能对照
+
+默认显示配置使用 render_scale = "auto"，窗口使用启动时适配后的窗口高度，无边框使用桌面高度。已有配置继续使用所选值。移动设备转译测试可先用 render_scale = 1 固定在 480 像素高，比较相同存档、视角和窗口模式下的结果。
+
+每 120 个三维帧记录原版绘制笔数、三维命令缓冲提交次数、绘制准备和提交耗时、呈现耗时。呈现含交换链等待。加载计时从读档、战斗入口及战斗场景初始化分别计至下一次三维呈现，各项可能重叠。首次和再次进入同一场景应分开记录。

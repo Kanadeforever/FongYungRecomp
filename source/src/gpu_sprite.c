@@ -57,7 +57,7 @@ static bool init_renderer(SDL_GPUDevice *device,FYSpriteRenderer *renderer) {
     SDL_GPUSamplerCreateInfo sampler={.min_filter=SDL_GPU_FILTER_NEAREST,.mag_filter=SDL_GPU_FILTER_NEAREST,
         .address_mode_u=SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,.address_mode_v=SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE,
         .address_mode_w=SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE};
-    SDL_GPUBufferCreateInfo vb={.usage=SDL_GPU_BUFFERUSAGE_VERTEX,.size=6*sizeof(SpriteVertex)};
+    SDL_GPUBufferCreateInfo vb={.usage=SDL_GPU_BUFFERUSAGE_VERTEX,.size=6*sizeof(SpriteVertex)*SDL_arraysize(renderer->sources)};
     SDL_GPUTransferBufferCreateInfo transfer={.usage=SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,.size=vb.size};
     renderer->sampler=SDL_CreateGPUSampler(device,&sampler);
     renderer->vertices=SDL_CreateGPUBuffer(device,&vb);
@@ -77,27 +77,49 @@ bool fy_sprite_draw(SDL_GPUDevice *device,FYSpriteRenderer *renderer,SDL_GPUText
     float u0=(float)src.x/source_w,v0=(float)src.y/source_h,u1=(float)(src.x+src.w)/source_w,v1=(float)(src.y+src.h)/source_h;
     SpriteVertex vertices[]={{l,t,1,1,1,1,u0,v0},{r,t,1,1,1,1,u1,v0},{l,b,1,1,1,1,u0,v1},
                              {l,b,1,1,1,1,u0,v1},{r,t,1,1,1,1,u1,v0},{r,b,1,1,1,1,u1,v1}};
-    void *mapped=SDL_MapGPUTransferBuffer(device,renderer->upload,true);
-    if (!mapped) return false;
-    memcpy(mapped,vertices,sizeof(vertices)); SDL_UnmapGPUTransferBuffer(device,renderer->upload);
+    if (renderer->count && (renderer->target!=target || renderer->count==SDL_arraysize(renderer->sources)) &&
+        !fy_sprite_flush(device,renderer)) return false;
+    if (!renderer->count) {
+        renderer->mapped=SDL_MapGPUTransferBuffer(device,renderer->upload,true);
+        if (!renderer->mapped) return false;
+        renderer->target=target;
+        renderer->width=target_w;
+        renderer->height=target_h;
+    }
+    memcpy(renderer->mapped+renderer->count*sizeof(vertices),vertices,sizeof(vertices));
+    renderer->sources[renderer->count++]=source;
+    return renderer->recording || fy_sprite_flush(device,renderer);
+}
+
+/* 按原版顺序逐张绑定纹理，避免打乱重叠图块的透明混合。 */
+bool fy_sprite_flush(SDL_GPUDevice *device,FYSpriteRenderer *renderer) {
+    Uint32 count=renderer->count;
+    if (!count) return true;
+    renderer->count=0;
+    SDL_UnmapGPUTransferBuffer(device,renderer->upload);
+    renderer->mapped=NULL;
     SDL_GPUCommandBuffer *cmd=SDL_AcquireGPUCommandBuffer(device);
     if (!cmd) return false;
     SDL_GPUCopyPass *copy=SDL_BeginGPUCopyPass(cmd);
     if (!copy) { SDL_CancelGPUCommandBuffer(cmd); return false; }
     SDL_GPUTransferBufferLocation from={.transfer_buffer=renderer->upload};
-    SDL_GPUBufferRegion to={.buffer=renderer->vertices,.size=sizeof(vertices)};
+    SDL_GPUBufferRegion to={.buffer=renderer->vertices,.size=count*6*sizeof(SpriteVertex)};
     SDL_UploadToGPUBuffer(copy,&from,&to,true); SDL_EndGPUCopyPass(copy);
     /* LOAD 保留此前场景；不执行清屏，也不将 GPU 结果读回 CPU。 */
-    SDL_GPUColorTargetInfo color={.texture=target,.load_op=SDL_GPU_LOADOP_LOAD,.store_op=SDL_GPU_STOREOP_STORE};
+    SDL_GPUColorTargetInfo color={.texture=renderer->target,.load_op=SDL_GPU_LOADOP_LOAD,.store_op=SDL_GPU_STOREOP_STORE};
     SDL_GPURenderPass *pass=SDL_BeginGPURenderPass(cmd,&color,1,NULL);
     if (!pass) { SDL_CancelGPUCommandBuffer(cmd); return false; }
     SDL_BindGPUGraphicsPipeline(pass,renderer->pipeline);
     SDL_GPUBufferBinding vb={.buffer=renderer->vertices}; SDL_BindGPUVertexBuffers(pass,0,&vb,1);
-    SDL_GPUTextureSamplerBinding sb={.texture=source,.sampler=renderer->sampler}; SDL_BindGPUFragmentSamplers(pass,0,&sb,1);
     /* 与 SDL 上游着色器的 MVP 布局一致，将左上角像素坐标转成裁剪坐标。 */
-    float mvp[16]={2.0f/target_w,0,0,0,0,-2.0f/target_h,0,0,0,0,1,0,-1,1,0,1};
+    float mvp[16]={2.0f/renderer->width,0,0,0,0,-2.0f/renderer->height,0,0,0,0,1,0,-1,1,0,1};
     float constants[4]={1,0,0,0};
     SDL_PushGPUVertexUniformData(cmd,0,mvp,sizeof(mvp)); SDL_PushGPUFragmentUniformData(cmd,0,constants,sizeof(constants));
-    SDL_DrawGPUPrimitives(pass,6,1,0,0); SDL_EndGPURenderPass(pass);
+    for (Uint32 i=0;i<count;i++) {
+        SDL_GPUTextureSamplerBinding sb={.texture=renderer->sources[i],.sampler=renderer->sampler};
+        SDL_BindGPUFragmentSamplers(pass,0,&sb,1);
+        SDL_DrawGPUPrimitives(pass,6,1,i*6,0);
+    }
+    SDL_EndGPURenderPass(pass);
     return SDL_SubmitGPUCommandBuffer(cmd);
 }

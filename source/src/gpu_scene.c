@@ -1,19 +1,49 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-/* 支持不透明 RGB565 纹理、预光照漫反射及 CPU 方向光参考计算、
- * 世界/视图/投影、三角形列表及深度。支持源色键丢弃；支持普通 Alpha 混合；镜面高光采用单独的颜色插值，暂不包含距离雾。
- * 复用 SDL 的顶点/片元着色器，XYZ 顶点由固定上游 SPIR-V 派生。 */
+/* 原版顶点直接上传，光照、颜色解包及矩阵变换由 Vulkan 顶点着色器处理。 */
 #include "gpu_scene.h"
 #include <stddef.h>
 #include <math.h>
 #include <string.h>
-#include "fy_scene.vert.spv.h"
-#include "texture_rgb.frag.spv.h"
-#include "color.frag.spv.h"
-#include "fy_scene_key.frag.spv.h"
-
 #include "shaders/specular_spv.h"
 
-typedef struct { float x,y,z,r,g,b,a,u,v,sr,sg,sb; } SceneVertex;
+_Static_assert(sizeof(FYNormalVertex)==32 && sizeof(FYLitVertex)==32,"原版顶点步长应为32");
+_Static_assert(offsetof(FYSceneUniform,lights)+FY_LIGHT_BLOCK*sizeof(FYLightUniform)<=4096,"SDL Vulkan 单次常量上传上限为4 KiB");
+
+/* 每笔只准备一次材质和光源，逐顶点的法线、光照及镜面计算交给 GPU。 */
+bool fy_scene_uniform(FYSceneUniform *out,const float world[16],const FYLighting *m,
+    const FYSceneLight *lights,Uint32 count) {
+    if (count>FY_GPU_LIGHTS) return false;
+    memcpy(out->world,world,64);
+    memcpy(out->diffuse,m->diffuse,16);
+    memcpy(out->specular,m->specular,12);
+    memcpy(out->eye,m->eye,12);
+    out->specular[3]=m->power;
+    memcpy(out->emissive,m->emissive,12);
+    memcpy(out->ambient,m->ambient,12);
+    memcpy(out->global_ambient,m->global_ambient,12);
+    for (Uint32 i=0;i<count;i++) {
+        const FYSceneLight *l=&lights[i];
+        FYLightUniform *u=&out->lights[i];
+        if (!l->point || l->spot) {
+            const float *dir=l->direction;
+            if ((!dir[0] && !dir[1] && !dir[2]) || !isfinite(dir[0]) || !isfinite(dir[1]) || !isfinite(dir[2]))
+                return SDL_SetError("无效方向光");
+            memcpy(u->direction,dir,12);
+        }
+        u->direction[3]=l->spot?2:l->point?1:0;
+        memcpy(u->color,l->color,12);
+        u->color[3]=!l->no_specular;
+        memcpy(u->position,l->position,12);
+        u->position[3]=l->range;
+        memcpy(u->attenuation,l->attenuation,12);
+        if (l->spot) {
+            u->cone[0]=l->theta;
+            u->cone[1]=l->phi;
+            u->cone[2]=l->falloff;
+        }
+    }
+    return true;
+}
 
 /* D3D 采用行向量，先世界、再视图、最后投影；保留行主序字节布局。
  * SDL 派生顶点着色器使用与其二维 MVP 相同的布局，不在 CPU 做透视除法。 */
@@ -151,7 +181,9 @@ void fy_scene_destroy(SDL_GPUDevice *d,FYSceneRenderer *r) {
     /* pipeline 只是当前缓存项的别名，所有权统一交给缓存。 */
     for (unsigned i=0;i<SDL_arraysize(r->cache);i++)
         if (r->cache[i]) SDL_ReleaseGPUGraphicsPipeline(d,r->cache[i]);
-    if (r->sampler) SDL_ReleaseGPUSampler(d,r->sampler);
+    for (unsigned i=0;i<SDL_arraysize(r->samplers);i++)
+        if (r->samplers[i]) SDL_ReleaseGPUSampler(d,r->samplers[i]);
+    SDL_free(r->batch);
     if (r->vertices) SDL_ReleaseGPUBuffer(d,r->vertices);
     if (r->indices) SDL_ReleaseGPUBuffer(d,r->indices);
     if (r->upload) SDL_ReleaseGPUTransferBuffer(d,r->upload);
@@ -170,31 +202,31 @@ static bool pipeline(SDL_GPUDevice *d,FYSceneRenderer *r,const FYSceneState *s,b
     unsigned shader=!textured?0:s->color_key?2:1;
     /* 每追加一种状态，先乘它的取值数量再加从零开始的编号。范围已在入口检查。 */
     unsigned blend=!s->alpha_blend?0:s->additive?(s->square_source?6:s->scale_source?4:3):s->inverse_color?(s->keep_source?5:2):1;
-    unsigned key=((shader+3u*s->specular)*7+blend)*3+(s->cull-1);
+    // 常见场景仅绑定一个常量区。更多光源使用完整的四区版本。
+    bool extended=s->light_count>FY_LIGHT_BLOCK;
+    unsigned key=((shader+3*extended)*7+blend)*3+(s->cull-1);
     key=(key*8+(s->z_func-1))*4+s->z_enable*2+s->z_write;
     SDL_GPUGraphicsPipeline **slot=&r->cache[key];
     if (!*slot) {
-        SDL_GPUShaderCreateInfo vs={.code=fy_scene_vert_spv,.code_size=sizeof(fy_scene_vert_spv),
+        SDL_GPUShaderCreateInfo vs={.code=(const Uint8*)specular_vert_spv,.code_size=sizeof(specular_vert_spv),
             .entrypoint="main",.format=SDL_GPU_SHADERFORMAT_SPIRV,.stage=SDL_GPU_SHADERSTAGE_VERTEX,.num_uniform_buffers=1};
-        SDL_GPUShaderCreateInfo fs={.code=!textured?color_frag_spv:s->color_key?fy_scene_key_frag_spv:texture_rgb_frag_spv,
-            .code_size=!textured?sizeof(color_frag_spv):s->color_key?sizeof(fy_scene_key_frag_spv):sizeof(texture_rgb_frag_spv),
-            .entrypoint="main",.format=SDL_GPU_SHADERFORMAT_SPIRV,.stage=SDL_GPU_SHADERSTAGE_FRAGMENT,.num_uniform_buffers=1,.num_samplers=textured?1:0};
-        if (s->specular) {
-            vs.code=(const Uint8*)specular_vert_spv;
-            vs.code_size=sizeof(specular_vert_spv);
-            fs.code=(const Uint8*)(!textured?specular_frag_spv:s->color_key?specular_keyed_spv:specular_texture_spv);
-            fs.code_size=!textured?sizeof(specular_frag_spv):s->color_key?sizeof(specular_keyed_spv):sizeof(specular_texture_spv);
-            fs.num_uniform_buffers=0;
+        if (extended) {
+            vs.code=(const Uint8*)many_lights_spv;
+            vs.code_size=sizeof(many_lights_spv);
+            vs.num_uniform_buffers=4;
         }
+        SDL_GPUShaderCreateInfo fs={
+            .code=(const Uint8*)(!textured?specular_frag_spv:s->color_key?specular_keyed_spv:specular_texture_spv),
+            .code_size=!textured?sizeof(specular_frag_spv):s->color_key?sizeof(specular_keyed_spv):sizeof(specular_texture_spv),
+            .entrypoint="main",.format=SDL_GPU_SHADERFORMAT_SPIRV,.stage=SDL_GPU_SHADERSTAGE_FRAGMENT,.num_samplers=textured?1:0};
         SDL_GPUShader *v=SDL_CreateGPUShader(d,&vs),*f=SDL_CreateGPUShader(d,&fs);
         SDL_GPUGraphicsPipeline *p=NULL;
         if (v && f) {
-            SDL_GPUVertexBufferDescription vb={.slot=0,.pitch=sizeof(SceneVertex),.input_rate=SDL_GPU_VERTEXINPUTRATE_VERTEX};
+            SDL_GPUVertexBufferDescription vb={.slot=0,.pitch=sizeof(FYLitVertex),.input_rate=SDL_GPU_VERTEXINPUTRATE_VERTEX};
             SDL_GPUVertexAttribute a[]={
-                {.location=0,.format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,.offset=offsetof(SceneVertex,x)},
-                {.location=1,.format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4,.offset=offsetof(SceneVertex,r)},
-                {.location=2,.format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,.offset=offsetof(SceneVertex,u)},
-                {.location=3,.format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,.offset=offsetof(SceneVertex,sr)}};
+                {.location=0,.format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT3,.offset=0},
+                {.location=1,.format=SDL_GPU_VERTEXELEMENTFORMAT_UINT3,.offset=12},
+                {.location=2,.format=SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2,.offset=24}};
             SDL_GPUColorTargetDescription color={.format=SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM};
             /* 普通透明按源 Alpha 加权。逆色模式只保留目标乘以源色补数，
              * 对 Alpha 通道使用源 Alpha 的补数。 */
@@ -222,7 +254,7 @@ static bool pipeline(SDL_GPUDevice *d,FYSceneRenderer *r,const FYSceneState *s,b
             }
             SDL_GPUGraphicsPipelineCreateInfo info={.vertex_shader=v,.fragment_shader=f,
                 .primitive_type=SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
-                .vertex_input_state={.vertex_buffer_descriptions=&vb,.num_vertex_buffers=1,.vertex_attributes=a,.num_vertex_attributes=s->specular?4:3},
+                .vertex_input_state={.vertex_buffer_descriptions=&vb,.num_vertex_buffers=1,.vertex_attributes=a,.num_vertex_attributes=3},
                 .rasterizer_state={.fill_mode=SDL_GPU_FILLMODE_FILL,.cull_mode=s->cull==1?SDL_GPU_CULLMODE_NONE:SDL_GPU_CULLMODE_BACK,
                     .front_face=s->cull==2?SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE:SDL_GPU_FRONTFACE_CLOCKWISE,.enable_depth_clip=true},
                 .multisample_state={.sample_count=SDL_GPU_SAMPLECOUNT_1},
@@ -239,7 +271,8 @@ static bool pipeline(SDL_GPUDevice *d,FYSceneRenderer *r,const FYSceneState *s,b
         ++r->created;
     }
     r->pipeline=*slot;
-    if (textured && (!r->sampler || r->mag_filter!=s->mag_filter || r->min_filter!=s->min_filter || r->address!=s->address)) {
+    unsigned index=((s->mag_filter-1)*2+s->min_filter-1)*3+s->address-1;
+    if (textured && !r->samplers[index]) {
         static const SDL_GPUSamplerAddressMode mode[]={SDL_GPU_SAMPLERADDRESSMODE_REPEAT,SDL_GPU_SAMPLERADDRESSMODE_REPEAT,
             SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT,SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE};
         SDL_GPUSamplerCreateInfo info={.mag_filter=s->mag_filter==2?SDL_GPU_FILTER_LINEAR:SDL_GPU_FILTER_NEAREST,
@@ -247,18 +280,18 @@ static bool pipeline(SDL_GPUDevice *d,FYSceneRenderer *r,const FYSceneState *s,b
             .address_mode_u=mode[s->address],.address_mode_v=mode[s->address],.address_mode_w=mode[s->address]};
         SDL_GPUSampler *p=SDL_CreateGPUSampler(d,&info);
         if(!p) return false;
-        if(r->sampler) SDL_ReleaseGPUSampler(d,r->sampler);
-        r->sampler=p; r->mag_filter=s->mag_filter; r->min_filter=s->min_filter; r->address=s->address;
+        r->samplers[index]=p;
     }
+    r->sampler=r->samplers[index];
     return true;
 }
 /* 缓冲大小按倍数扩容，避免正常绘制反复创建 GPU 对象。 */
 static bool buffers(SDL_GPUDevice *d,FYSceneRenderer *r,Uint32 nv,Uint32 ni) {
-    Uint32 vb=nv*sizeof(SceneVertex),ib=ni*sizeof(Uint16);
+    Uint32 vb=nv*sizeof(FYLitVertex),ib=ni*sizeof(Uint16);
     /* SDL 的拷贝大小采用 4 字节对齐，奇数索引数需要额外填充。 */
     ib=(ib+3u)&~3u;
     if(vb<=r->vertex_capacity && ib<=r->index_capacity) return true;
-    Uint32 vc=r->vertex_capacity?r->vertex_capacity:4096,ic=r->index_capacity?r->index_capacity:4096;
+    Uint32 vc=r->vertex_capacity?r->vertex_capacity:524288,ic=r->index_capacity?r->index_capacity:131072;
     while(vc<vb) vc*=2;
     while(ic<ib) ic*=2;
     SDL_GPUBufferCreateInfo v={.usage=SDL_GPU_BUFFERUSAGE_VERTEX,.size=vc},i={.usage=SDL_GPU_BUFFERUSAGE_INDEX,.size=ic};
@@ -277,58 +310,132 @@ static bool buffers(SDL_GPUDevice *d,FYSceneRenderer *r,Uint32 nv,Uint32 ni) {
     r->vertices=new_v; r->indices=new_i; r->upload=new_t; r->vertex_capacity=vc; r->index_capacity=ic;
     return true;
 }
-bool fy_scene_draw(SDL_GPUDevice *d,FYSceneRenderer *r,SDL_GPUTexture *color,SDL_GPUTexture *depth,
-    SDL_GPUTexture *texture,const FYSceneState *s,const float mvp[16],const FYLitVertex *vertices,
-    Uint32 nv,const Uint16 *indices,Uint32 ni) {
-    /* 上层负责 Guest 内存边界检查；这里再限定数量，防止宿主缓冲乘法溢出。 */
-    if(!d || !r || !color || !depth || !s || !mvp || !vertices || !indices ||
-       !nv || nv>65535 || !ni || ni>65535u*3 || ni%3) return SDL_SetError("无效三维绘制输入");
-    for(Uint32 k=0;k<ni;k++) if(indices[k]>=nv) return SDL_SetError("索引越界");
-    /* 无纹理时不能执行源色键比较，调用者必须关闭该状态。 */
-    if(!texture && s->color_key) return SDL_SetError("无纹理绘制不能启用源色键");
-    if(!pipeline(d,r,s,texture!=NULL) || !buffers(d,r,nv,ni)) return false;
-    unsigned char *mapped=SDL_MapGPUTransferBuffer(d,r->upload,true);
-    if(!mapped) return false;
-    SceneVertex *out=(SceneVertex *)mapped;
-    for(Uint32 k=0;k<nv;k++) {
-        const FYLitVertex *v=&vertices[k]; Uint32 c=v->diffuse;
-        /* RGB565 无 Alpha，原版 ALPHAOP=SELECTARG2(DIFFUSE)，保留漫反射 Alpha。 */
-        out[k]=(SceneVertex){v->x,v->y,v->z,((c>>16)&255)/255.0f,((c>>8)&255)/255.0f,(c&255)/255.0f,((c>>24)&255)/255.0f,v->u,v->v,
-            ((v->specular>>16)&255)/255.0f,((v->specular>>8)&255)/255.0f,(v->specular&255)/255.0f};
-    }
-    Uint32 ib=ni*sizeof(Uint16),padded=(ib+3u)&~3u;
-    memcpy(mapped+r->vertex_capacity,indices,ib);
-    memset(mapped+r->vertex_capacity+ib,0,padded-ib);
+/* 每笔保存独立的绘制状态。顶点和索引直接复制到正在映射的上传区，
+ * 原版返回后即可重用自己的内存。 */
+typedef struct {
+    SDL_GPUGraphicsPipeline *pipeline;
+    SDL_GPUTexture *texture;
+    SDL_GPUSampler *sampler;
+    SDL_GPUViewport viewport;
+    Uint32 vertex_offset,index_offset,count,uniform_size;
+    FYSceneUniform uniform;
+} SceneDraw;
+
+struct FYSceneBatch {
+    SDL_GPUTexture *color,*depth;
+    Uint8 *mapped;
+    Uint32 vertices,indices,count;
+    SceneDraw draws[256];
+};
+
+bool fy_scene_flush(SDL_GPUDevice *d,FYSceneRenderer *r) {
+    struct FYSceneBatch *batch=r->batch;
+    if (!batch || !batch->count) return true;
     SDL_UnmapGPUTransferBuffer(d,r->upload);
+    batch->mapped=NULL;
+    Uint32 count=batch->count;
+    batch->count=0;
     SDL_GPUCommandBuffer *cmd=SDL_AcquireGPUCommandBuffer(d);
-    if(!cmd) return false;
+    if (!cmd) return false;
     SDL_GPUCopyPass *copy=SDL_BeginGPUCopyPass(cmd);
-    if(!copy) { SDL_CancelGPUCommandBuffer(cmd); return false; }
+    if (!copy) { SDL_CancelGPUCommandBuffer(cmd); return false; }
+    // 先上传本批实际写入的两段数据，再按原版顺序绘制，避免覆盖在途帧。
     SDL_GPUTransferBufferLocation from={.transfer_buffer=r->upload};
-    SDL_GPUBufferRegion to={.buffer=r->vertices,.size=nv*sizeof(SceneVertex)};
+    SDL_GPUBufferRegion to={.buffer=r->vertices,.size=batch->vertices};
     SDL_UploadToGPUBuffer(copy,&from,&to,true);
-    from.offset=r->vertex_capacity; to=(SDL_GPUBufferRegion){.buffer=r->indices,.size=padded};
-    SDL_UploadToGPUBuffer(copy,&from,&to,true); SDL_EndGPUCopyPass(copy);
-    /* LOAD 保留同一场景之前的颜色与深度。正常路径不等待 GPU。 */
-    SDL_GPUColorTargetInfo ct={.texture=color,.load_op=SDL_GPU_LOADOP_LOAD,.store_op=SDL_GPU_STOREOP_STORE};
-    SDL_GPUDepthStencilTargetInfo dt={.texture=depth,.load_op=SDL_GPU_LOADOP_LOAD,.store_op=SDL_GPU_STOREOP_STORE,
+    from.offset=r->vertex_capacity;
+    to=(SDL_GPUBufferRegion){.buffer=r->indices,.size=batch->indices};
+    SDL_UploadToGPUBuffer(copy,&from,&to,true);
+    SDL_EndGPUCopyPass(copy);
+    SDL_GPUColorTargetInfo ct={.texture=batch->color,.load_op=SDL_GPU_LOADOP_LOAD,.store_op=SDL_GPU_STOREOP_STORE};
+    SDL_GPUDepthStencilTargetInfo dt={.texture=batch->depth,.load_op=SDL_GPU_LOADOP_LOAD,.store_op=SDL_GPU_STOREOP_STORE,
         .stencil_load_op=SDL_GPU_LOADOP_DONT_CARE,.stencil_store_op=SDL_GPU_STOREOP_DONT_CARE};
     SDL_GPURenderPass *pass=SDL_BeginGPURenderPass(cmd,&ct,1,&dt);
-    if(!pass) { SDL_CancelGPUCommandBuffer(cmd); return false; }
-    SDL_BindGPUGraphicsPipeline(pass,r->pipeline);
-    SDL_SetGPUViewport(pass,&s->viewport);
+    if (!pass) { SDL_CancelGPUCommandBuffer(cmd); return false; }
+    SDL_GPUGraphicsPipeline *bound=NULL;
     SDL_GPUBufferBinding vb={.buffer=r->vertices},idx={.buffer=r->indices};
-    SDL_BindGPUVertexBuffers(pass,0,&vb,1);
-    SDL_BindGPUIndexBuffer(pass,&idx,SDL_GPU_INDEXELEMENTSIZE_16BIT);
-    /* 纯色片元着色器没有采样器资源，不能绑定空纹理。 */
-    if(texture) {
-        SDL_GPUTextureSamplerBinding sb={.texture=texture,.sampler=r->sampler};
-        SDL_BindGPUFragmentSamplers(pass,0,&sb,1);
+    for (Uint32 i=0;i<count;i++) {
+        const SceneDraw *draw=&batch->draws[i];
+        if (bound!=draw->pipeline) {
+            bound=draw->pipeline;
+            SDL_BindGPUGraphicsPipeline(pass,bound);
+            SDL_BindGPUVertexBuffers(pass,0,&vb,1);
+            SDL_BindGPUIndexBuffer(pass,&idx,SDL_GPU_INDEXELEMENTSIZE_16BIT);
+        }
+        SDL_SetGPUViewport(pass,&draw->viewport);
+        if (draw->texture) {
+            SDL_GPUTextureSamplerBinding sb={.texture=draw->texture,.sampler=draw->sampler};
+            SDL_BindGPUFragmentSamplers(pass,0,&sb,1);
+        }
+        // SDL Vulkan 的单个常量区最多 4096 字节。首区同时携带矩阵和材质。
+        const Uint32 block=FY_LIGHT_BLOCK*sizeof(FYLightUniform);
+        const Uint32 first=offsetof(FYSceneUniform,lights)+block;
+        SDL_PushGPUVertexUniformData(cmd,0,&draw->uniform,SDL_min(first,draw->uniform_size));
+        if (draw->uniform_size>first) {
+            Uint32 remaining=draw->uniform_size-first;
+            for (unsigned slot=1;slot<4;slot++) {
+                Uint32 size=SDL_min(block,remaining);
+                // 着色器声明的每个槽都需要有效绑定，未用的槽不会被读取。
+                const void *data=&draw->uniform.lights[slot*FY_LIGHT_BLOCK];
+                SDL_PushGPUVertexUniformData(cmd,slot,size?data:draw->uniform.mode,size?size:16);
+                remaining-=size;
+            }
+        }
+        SDL_DrawGPUIndexedPrimitives(pass,draw->count,1,draw->index_offset,draw->vertex_offset,0);
     }
-    float constants[4]={1,0,0,0};
-    SDL_PushGPUVertexUniformData(cmd,0,mvp,64);
-    if (!s->specular) SDL_PushGPUFragmentUniformData(cmd,0,constants,sizeof(constants));
-    SDL_DrawGPUIndexedPrimitives(pass,ni,1,0,0,0);
     SDL_EndGPURenderPass(pass);
+    ++r->submissions;
     return SDL_SubmitGPUCommandBuffer(cmd);
+}
+
+bool fy_scene_draw(SDL_GPUDevice *d,FYSceneRenderer *r,SDL_GPUTexture *color,SDL_GPUTexture *depth,
+    SDL_GPUTexture *texture,const FYSceneState *s,const float mvp[16],const void *vertices,
+    Uint32 nv,const Uint16 *indices,Uint32 ni) {
+    if(!d || !r || !color || !depth || !s || !mvp || !vertices || !indices ||
+       s->light_count>FY_GPU_LIGHTS || !nv || nv>65535 || !ni || ni>65535u*3 || ni%3) return SDL_SetError("无效三维绘制输入");
+    for(Uint32 k=0;k<ni;k++) if(indices[k]>=nv) return SDL_SetError("索引越界");
+    if(!texture && s->color_key) return SDL_SetError("无纹理绘制不能启用源色键");
+    if(!pipeline(d,r,s,texture!=NULL)) return false;
+    if (!r->batch) r->batch=SDL_calloc(1,sizeof(*r->batch));
+    struct FYSceneBatch *batch=r->batch;
+    if (!batch) return false;
+    Uint32 vb=nv*sizeof(FYLitVertex),ib=ni*sizeof(Uint16),padded=(ib+3u)&~3u;
+    // 目标变化或缓冲即将写满时先提交，不能让扩容使旧地址失效。
+    if (batch->count && (batch->color!=color || batch->depth!=depth ||
+        batch->count==SDL_arraysize(batch->draws) || batch->vertices+vb>r->vertex_capacity ||
+        batch->indices+padded>r->index_capacity) && !fy_scene_flush(d,r)) return false;
+    if (!batch->count) {
+        if (!buffers(d,r,nv,ni)) return false;
+        batch->mapped=SDL_MapGPUTransferBuffer(d,r->upload,true);
+        if (!batch->mapped) return false;
+        batch->vertices=batch->indices=0;
+        batch->color=color;
+        batch->depth=depth;
+    }
+    SceneDraw *draw=&batch->draws[batch->count++];
+    draw->pipeline=r->pipeline;
+    draw->texture=texture;
+    draw->sampler=r->sampler;
+    draw->viewport=s->viewport;
+    draw->vertex_offset=batch->vertices/sizeof(FYLitVertex);
+    draw->index_offset=batch->indices/sizeof(Uint16);
+    draw->count=ni;
+    // 预光照顶点只需要矩阵和类型。法线顶点只上传当前有效的光源。
+    draw->uniform_size=offsetof(FYSceneUniform,world);
+    if (s->lighting) {
+        draw->uniform_size=offsetof(FYSceneUniform,lights)+s->light_count*sizeof(FYLightUniform);
+        memcpy(&draw->uniform,s->lighting,draw->uniform_size);
+    }
+    memcpy(draw->uniform.mvp,mvp,64);
+    draw->uniform.mode[0]=s->lighting?2:s->unlit?1:0;
+    draw->uniform.mode[1]=s->specular;
+    draw->uniform.mode[2]=s->light_count;
+    memcpy(batch->mapped+batch->vertices,vertices,vb);
+    Uint8 *dest=batch->mapped+r->vertex_capacity+batch->indices;
+    memcpy(dest,indices,ib);
+    memset(dest+ib,0,padded-ib);
+    batch->vertices+=vb;
+    batch->indices+=padded;
+    // 独立像素测试会在绘制后立即回读，只有明确处于场景内才延迟提交。
+    return r->recording || fy_scene_flush(d,r);
 }

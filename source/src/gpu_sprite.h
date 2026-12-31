@@ -8,7 +8,13 @@ typedef struct {
     SDL_GPUSampler *sampler;
     SDL_GPUBuffer *vertices;
     SDL_GPUTransferBuffer *upload;
+    /* 同一目标的连续矩形共用顶点缓冲。纹理替换及目标切换前提交。 */
+    SDL_GPUTexture *target,*sources[128];
+    Uint32 width,height,count;
+    Uint8 *mapped;
+    bool recording;
 } FYSpriteRenderer;
+bool fy_sprite_flush(SDL_GPUDevice *device,FYSpriteRenderer *renderer);
 void fy_sprite_destroy(SDL_GPUDevice *device,FYSpriteRenderer *renderer);
 /* 合成使用实际 GPU 采样、三角形和 Alpha 混合，保留目标上原有像素。 */
 bool fy_sprite_draw(SDL_GPUDevice *device,FYSpriteRenderer *renderer,SDL_GPUTexture *target,

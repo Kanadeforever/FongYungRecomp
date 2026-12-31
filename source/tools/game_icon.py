@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""从用户提供的 PE 提取 ICO，并将其作为原生 Windows 图标写入本地产物。"""
-import ctypes
+"""从用户提供的 PE 提取 ICO，用于 Windows 资源编译及链接后校验。"""
 import struct
 
 from pefile import PE
@@ -38,38 +37,3 @@ def extract_icon(exe, destination):
             contents += pixels
             offset += len(pixels)
     destination.write_bytes(records+contents)
-
-
-def install_icon(exe, icon):
-    # 由 Windows 负责写入 PE 资源表。更新失败时丢弃本次修改。
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    begin, update, end = kernel.BeginUpdateResourceW, kernel.UpdateResourceW, kernel.EndUpdateResourceW
-    begin.argtypes = [ctypes.c_wchar_p,ctypes.c_int]
-    begin.restype = ctypes.c_void_p
-    update.argtypes = [ctypes.c_void_p,ctypes.c_void_p,ctypes.c_void_p,ctypes.c_ushort,
-                       ctypes.c_void_p,ctypes.c_uint32]
-    update.restype = ctypes.c_int
-    end.argtypes = [ctypes.c_void_p,ctypes.c_int]
-    end.restype = ctypes.c_int
-    handle = begin(str(exe),False)
-    if not handle:
-        raise ctypes.WinError(ctypes.get_last_error())
-    discard = True
-    try:
-        def put(kind, identifier, data):
-            buffer = ctypes.create_string_buffer(bytes(data))
-            if not update(handle,kind,identifier,0,buffer,len(data)):
-                raise ctypes.WinError(ctypes.get_last_error())
-        data = icon.read_bytes()
-        _, _, count = struct.unpack_from("<HHH",data)
-        group = bytearray(data[:6])
-        for i in range(count):
-            row = 6+16*i
-            length, offset = struct.unpack_from("<II",data,row+8)
-            put(3,i+1,data[offset:offset+length])
-            group += data[row:row+12]+struct.pack("<H",i+1)
-        put(14,1,group)
-        discard = False
-    finally:
-        if not end(handle,discard) and not discard:
-            raise ctypes.WinError(ctypes.get_last_error())

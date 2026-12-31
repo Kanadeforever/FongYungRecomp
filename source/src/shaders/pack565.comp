@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#version 450
+// 原版锁定屏幕时需要中央逻辑画面。每个线程按最近邻采样两个像素，打包为一个整数。
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D frame;
+layout(set=1,binding=0,std430) writeonly buffer Result { uint words[]; } dst;
+layout(set=2,binding=0) uniform Params { ivec4 rect; ivec2 size; } params;
+
+uint pixel(ivec2 p) {
+    if (p.x>=params.size.x) return 0u;
+    ivec2 coord=params.rect.xy+((2*p+1)*params.rect.zw)/(2*params.size);
+    uvec3 rgb=uvec3(texelFetch(frame,coord,0).rgb*255.0+0.5);
+    return ((rgb.r>>3u)<<11u)|((rgb.g>>2u)<<5u)|(rgb.b>>3u);
+}
+
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy)*ivec2(2,1);
+    if (any(greaterThanEqual(p,params.size))) return;
+    int index=p.y*((params.size.x+1)/2)+p.x/2;
+    dst.words[index]=pixel(p)|(pixel(p+ivec2(1,0))<<16u);
+}

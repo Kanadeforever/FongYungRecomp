@@ -43,7 +43,20 @@ static Uint32 SDLCALL report_battle_progress(void *context, SDL_TimerID timer, U
     return interval;
 }
 
-void fy_battle_frame_presented(void) {
+/* 从原版入口计到下一次三维呈现，区分读档、战斗准备和战斗场景初始化。 */
+static Uint64 logic_steps;
+static Uint64 load_start,battle_start,battle_scene_start;
+static void report_loading(Uint64 *start,const char *name) {
+    if (!*start) return;
+    fprintf(stderr,"[加载计时] %s至三维呈现=%llu毫秒\n",name,(unsigned long long)(SDL_GetTicks()-*start));
+    *start=0;
+}
+void fy_battle_frame_presented(int scene) {
+    if (scene) {
+        report_loading(&load_start,"读档");
+        report_loading(&battle_start,"战斗入口");
+        report_loading(&battle_scene_start,"战斗场景初始化");
+    }
     if (battle_timer) atomic_fetch_add_explicit(&battle_frames,1,memory_order_relaxed);
 }
 /* 供 Windows 异常记录定位当前重编译函数。 */
@@ -51,6 +64,10 @@ unsigned fy_current_function(void) { return g_cur_func; }
 static _Thread_local recomp_ehframe_t *frames;
 void recomp_trace_enter(uint32_t va) {
     ++entered;
+    if (va==0x004A3800) logic_steps+=MEM32(g_esp+4);
+    if (va==0x004AD2D0) load_start=SDL_GetTicks();
+    if (va==0x004AABF0) battle_start=SDL_GetTicks();
+    if (va==0x004586F0) battle_scene_start=SDL_GetTicks();
     if (va==0x004A96E0 || va==0x004AA590) {
         extern void fy_invalidate_movement_view(void);
         ++scene_generation;
@@ -302,9 +319,10 @@ extern void fy_ddraw_release_window(void);
 static struct {
     bool borderless;
     int window_scale,render_scale,aspect_w,aspect_h;
-    bool mouse_grab;
-} display={false,1,0,16,9,false};
-static int render_w,render_h;
+    bool mouse_grab,vsync;
+    unsigned fps_limit;
+} display={false,1,-1,16,9,false,true,0};
+static int render_w,render_h,window_render_h;
 static bool fullscreen_requested;
 
 static char *trim_display(char *s) {
@@ -330,6 +348,12 @@ static void load_display_config(void) {
         if (created) {
             bool ok=fputs(
                 "[display]\r\n"
+                "# 垂直同步开启时由显示器控制呈现，忽略下方的帧率上限。\r\n"
+                "vsync = true\r\n"
+                "\r\n"
+                "# 关闭垂直同步后生效。0 表示不限帧，正整数限制每秒三维绘制次数。\r\n"
+                "fps_limit = 0\r\n"
+                "\r\n"
                 "# 启动模式：\"windowed\" 为窗口，\"borderless\" 为主显示器无边框全屏。F11 可临时切换。\r\n"
                 "mode = \"windowed\"\r\n"
                 "\r\n"
@@ -340,8 +364,8 @@ static void load_display_config(void) {
                 "# 填写双引号内的两个 1 到 100 的整数，宽高比范围为 1:2 到 4:1。无边框模式使用桌面比例。\r\n"
                 "aspect = \"16:9\"\r\n"
                 "\r\n"
-                "# 内部渲染高度。\"desktop\" 使用主显示器的桌面高度，也可填写整数 1 到 10，表示 480 像素的倍数。\r\n"
-                "render_scale = \"desktop\"\r\n"
+                "# 内部渲染高度。auto 使用启动窗口高度，全屏使用桌面高度。\"desktop\" 使用主显示器的桌面高度，也可填写整数 1 到 10，表示 480 像素的倍数。\r\n"
+                "render_scale = \"auto\"\r\n"
                 "\r\n"
                 "# 鼠标限制在游戏窗口内。true 开启，false 关闭。窗口失焦时 SDL 解除限制。\r\n"
                 "mouse_grab = false\r\n",created)>=0;
@@ -376,6 +400,18 @@ static void load_display_config(void) {
                     display.borderless=!strcmp(value,"\"borderless\"");
                     continue;
                 }
+            } else if (!strcmp(key,"vsync")) {
+                if (!strcmp(value,"true") || !strcmp(value,"false")) {
+                    display.vsync=!strcmp(value,"true");
+                    continue;
+                }
+            } else if (!strcmp(key,"fps_limit")) {
+                char *end;
+                long limit=strtol(value,&end,10);
+                if (end!=value && !*end && limit>=0 && limit<=1000000000) {
+                    display.fps_limit=(unsigned)limit;
+                    continue;
+                }
             } else if (!strcmp(key,"mouse_grab")) {
                 if (!strcmp(value,"true") || !strcmp(value,"false")) {
                     display.mouse_grab=!strcmp(value,"true");
@@ -391,6 +427,9 @@ static void load_display_config(void) {
             } else if (!strcmp(key,"render_scale") && !strcmp(value,"\"desktop\"")) {
                 display.render_scale=0;
                 continue;
+            } else if (!strcmp(key,"render_scale") && !strcmp(value,"\"auto\"")) {
+                display.render_scale=-1;
+                continue;
             } else if (!strcmp(key,"render_scale") || !strcmp(key,"window_scale")) {
                 char *end;
                 long scale=strtol(value,&end,10);
@@ -404,6 +443,49 @@ static void load_display_config(void) {
         fprintf(stderr,"[显示配置] 第 %u 行无效，保留现有值\n",line);
     }
     fclose(file);
+}
+
+/* 仅在窗口绑定后设置交换链。部分驱动只支持同步模式，按实际生效值调度。 */
+void fy_configure_present(SDL_GPUDevice *device,SDL_Window *window) {
+    const char *mode="VSYNC";
+    if (!display.vsync) {
+        SDL_GPUPresentMode selected=SDL_GPU_PRESENTMODE_IMMEDIATE;
+        if (!SDL_WindowSupportsGPUPresentMode(device,window,selected))
+            selected=SDL_GPU_PRESENTMODE_MAILBOX;
+        if (SDL_WindowSupportsGPUPresentMode(device,window,selected) &&
+            SDL_SetGPUSwapchainParameters(device,window,SDL_GPU_SWAPCHAINCOMPOSITION_SDR,selected))
+            mode=selected==SDL_GPU_PRESENTMODE_IMMEDIATE?"IMMEDIATE":"MAILBOX";
+        else {
+            display.vsync=true;
+            fprintf(stderr,"[交换链] 驱动无法关闭同步，使用默认 VSYNC\n");
+        }
+    }
+    fprintf(stderr,"[交换链] 模式=%s 帧率上限=%u（同步时忽略，0 为不限）\n",
+        mode,display.vsync?0:display.fps_limit);
+}
+
+/* 返回负数沿用原版定时器，零跳过本次绘制，正数只执行一次绘制。
+ * 到期前继续轮询其他任务，低帧率限制也不会让游戏逻辑跟着减速。 */
+int fy_render_due(void) {
+    static Uint64 next;
+    if (!desktop_boot_enabled) return -1;
+    uint32_t game=MEM32(0x004E7508);
+    if (!game || MEM32(game+8) || (SDL_GetWindowFlags(main_window)&SDL_WINDOW_MINIMIZED)) {
+        next=0;
+        return -1;
+    }
+    if (display.vsync || !display.fps_limit) return 1;
+    Uint64 now=SDL_GetTicksNS(),period=1000000000ULL/display.fps_limit;
+    if (now<next) return 0;
+    // 保留小幅抖动的时间余量，长时间加载后从当前时刻重新计时。
+    next=(now-next>=period?now:next)+period;
+    return 1;
+}
+
+void fy_report_logic_steps(void) {
+    static Uint64 previous;
+    if (previous) fprintf(stderr,"[逻辑统计] 同期更新步数=%llu\n",(unsigned long long)(logic_steps-previous));
+    previous=logic_steps;
 }
 
 void fy_desktop_render_extent(int *w,int *h) {
@@ -421,7 +503,8 @@ static void apply_fullscreen_request(void) {
         fprintf(stderr,"[显示配置] F11 无法切换：%s\n",SDL_GetError());
         return;
     }
-    int h=display.render_scale?logical_h*display.render_scale:desktop->h;
+    int h=display.render_scale>0?logical_h*display.render_scale:desktop->h;
+    if (before && display.render_scale<0) h=window_render_h;
     int aw=before?display.aspect_w:desktop->w,ah=before?display.aspect_h:desktop->h;
     int w=(int)(((int64_t)h*aw+ah/2)/ah);
     extern bool fy_resize_desktop_targets(int w,int h);
@@ -573,7 +656,9 @@ static void create_window(void) {
             SDL_Rect fitted=fy_view_rect(usable.w,usable.h,display.aspect_w,display.aspect_h);
             width=fitted.w; height=fitted.h;
         }
-        render_h=display.render_scale?h*display.render_scale:desktop->h;
+        window_render_h=height;
+        render_h=display.render_scale>0?h*display.render_scale:desktop->h;
+        if (!display.borderless && display.render_scale<0) render_h=height;
         int aw=display.borderless?desktop->w:display.aspect_w,ah=display.borderless?desktop->h:display.aspect_h;
         render_w=(int)(((int64_t)render_h*aw+ah/2)/ah);
         fprintf(stderr,"[显示配置] 窗口=%dx%d 内部渲染=%dx%d 无边框=%d\n",width,height,render_w,render_h,display.borderless);

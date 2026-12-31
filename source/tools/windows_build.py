@@ -42,7 +42,7 @@ def cmake_quote(path):
 
 def build_windows(out, sources, hle, include, sdl, ft, args, report, manifest):
     from pefile import PE
-    from game_icon import extract_icon, install_icon
+    from game_icon import extract_icon
     cc, cxx, machine = compiler_pair(args.cc)
     config = Path(__file__).resolve().parents[1]/'config/windows'
     # 强制使用已下载并核验的上游 Windows 适配层，不临时获取另一版本。
@@ -66,7 +66,7 @@ def build_windows(out, sources, hle, include, sdl, ft, args, report, manifest):
            '-DCMAKE_FIND_USE_SYSTEM_PACKAGE_REGISTRY=FALSE','-DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=TRUE',
            '-DCMAKE_C_COMPILER='+cc,'-DCMAKE_CXX_COMPILER='+cxx,
            '-DFY_HLE='+hle.as_posix(),'-DFY_INCLUDE='+include.as_posix(),'-DFY_SDL='+sdl.as_posix(),
-           '-DFY_FT='+ft.as_posix(),'-DFY_INPUTS='+inputs.as_posix(),'-DFY_OPT='+args.optimization,
+           '-DFY_FT='+ft.as_posix(),'-DFY_INPUTS='+inputs.as_posix(),'-DFY_VARIANT='+args.variant,
            '-DFY_PROVIDED='+str(int(args.sample=='provided'))]
     # 每阶段保存真实退出码及完整标准输出，构建中断也能定位失败。
     for name, command in [('configure',cmd),('compile',['cmake','--build',str(build),'--target','FongYungRecomp','--parallel',str(args.jobs)])]:
@@ -104,7 +104,11 @@ def build_windows(out, sources, hle, include, sdl, ft, args, report, manifest):
     program = build/'bin/FongYungRecomp.exe'
     if not program.is_file():
         raise ValueError('构建未产生 Windows 游戏程序')
-    install_icon(program, icon)
+    # 资源在链接时加入，避免事后更新 PE 截断调试符号。回读校验实际图标。
+    check_icon = out/'verified.ico'
+    extract_icon(program,check_icon)
+    if check_icon.read_bytes()!=icon.read_bytes():
+        raise ValueError('链接后的图标与原版图标不一致')
     image = PE(str(program),fast_load=True)
     try:
         if image.FILE_HEADER.Machine!=0x8664 or image.OPTIONAL_HEADER.Magic!=0x20b:
