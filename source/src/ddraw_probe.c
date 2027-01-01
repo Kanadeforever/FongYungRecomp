@@ -1643,6 +1643,20 @@ static void trace_scene_inputs(uint32_t fvf,const float matrices[3][16],const FY
         (double)lo[0],(double)lo[1],(double)lo[2],(double)hi[0],(double)hi[1],(double)hi[2]);
 }
 
+/* 原版用同一个入口画整屏渐变和对白框。只有覆盖逻辑画面四角的纯色四边形
+ * 才映射到整个渲染目标，保留原有颜色、透明度、深度和绘制顺序。 */
+static bool full_screen_overlay(const GuestLitVertex *vertices,uint32_t width,uint32_t height) {
+    unsigned corners=0;
+    for (unsigned i=0;i<4;i++) {
+        const GuestLitVertex *v=&vertices[i];
+        if ((v->x!=0 && v->x!=(float)width) || (v->y!=0 && v->y!=(float)height) ||
+            v->diffuse!=vertices[0].diffuse)
+            return false;
+        corners|=1u<<((v->x!=0)+2u*(v->y!=0));
+    }
+    return corners==15;
+}
+
 static void device_draw_indexed(void) {
     device_check();
     uint32_t prim=A32(1),fvf=A32(2),va=A32(3),nv=A32(4),ia=A32(5),ni=A32(6),flags=A32(7);
@@ -1734,10 +1748,14 @@ static void device_draw_indexed(void) {
             movement_view_ready=true;
         }
     }
-    /* 维持原版的垂直视野，按目标宽高比扩展横向。屏幕坐标顶点仍使用 4:3。 */
+    /* 三维按目标比例扩展视野。局部屏幕顶点仍使用居中的原版逻辑区域。 */
     SDL_Rect viewport={0,0,color_pair.width,color_pair.height};
-    if (fvf==0x1c4) viewport=fy_view_rect(color_pair.width,color_pair.height,surface_owner->mode_w,surface_owner->mode_h);
-    else {
+    if (fvf==0x1c4) {
+        uint32_t w=surface_owner->mode_w,h=surface_owner->mode_h;
+        bool overlay=!ti && nv==4 && ni==6 && !v->desc[1] && !v->desc[2] &&
+            v->desc[3]==w && v->desc[4]==h && full_screen_overlay(hle_ptr(va),w,h);
+        if (!overlay) viewport=fy_view_rect(color_pair.width,color_pair.height,w,h);
+    } else {
         float correction=scene_horizontal_scale();
         for (unsigned j=0;j<16;j+=4) mvp[j]*=correction;
     }
@@ -2382,6 +2400,14 @@ int fy_ddraw_window_test(uint32_t hwnd) {
         uint16_t ix[3]={0,1,2};
         uint32_t maxidx=0;
         /* 开场人物起身后的首笔屏幕矩形使用四个已变换顶点和六个索引。 */
+        GuestLitVertex overlay[4]={{.diffuse=0x80000000},
+            {.y=480,.diffuse=0x80000000},{.x=640,.y=480,.diffuse=0x80000000},
+            {.x=640,.diffuse=0x80000000}};
+        bool overlay_ok=full_screen_overlay(overlay,640,480);
+        overlay[0].y=overlay[3].y=416;
+        overlay_ok &= !full_screen_overlay(overlay,640,480);
+        fprintf(stderr,"[遮罩] 整屏渐变与局部对白识别%s\n",overlay_ok?"通过":"失败");
+        ok &= overlay_ok;
         bool draw_ok=draw_shape_valid(4,0x1c4,0x1000,4,0x2000,6)
             && draw_shape_valid(4,0x1e2,0x1000,3,0x2000,3)
             && !draw_shape_valid(4,0x1e2,0xfffffffcu,3,0x2000,3)
